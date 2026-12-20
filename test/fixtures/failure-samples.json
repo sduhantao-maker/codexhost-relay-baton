@@ -1,0 +1,173 @@
+[
+  {
+    "harnessId": "claude-code",
+    "status": "failed",
+    "message": "Claude Code rate limit reached",
+    "expectedKind": "rateLimit",
+    "expectedResetsAt": null,
+    "source": "code",
+    "visibility": "conditional"
+  },
+  {
+    "harnessId": "claude-code",
+    "status": "failed",
+    "message": "Claude Code usage limit reached",
+    "expectedKind": "quota",
+    "expectedResetsAt": null,
+    "source": "code",
+    "visibility": "conditional"
+  },
+  {
+    "harnessId": "claude-code",
+    "status": "failed",
+    "message": "Claude Code usage limit reached (resets at 2026-12-02T01:00:00.000Z)",
+    "expectedKind": "quota",
+    "expectedResetsAt": "2026-12-02T01:00:00.000Z",
+    "source": "code",
+    "visibility": "conditional"
+  },
+  {
+    "harnessId": "claude-code",
+    "status": "failed",
+    "message": "Claude Code billing or credit limit reached",
+    "expectedKind": "quota",
+    "expectedResetsAt": null,
+    "source": "code",
+    "visibility": "conditional"
+  },
+  {
+    "harnessId": "claude-code",
+    "status": "failed",
+    "message": "External Harness failed during execution",
+    "expectedKind": "unknown",
+    "expectedResetsAt": null,
+    "source": "code",
+    "visibility": "public"
+  },
+  {
+    "harnessId": "claude-code",
+    "status": "failed",
+    "message": "External Harness authentication required during execution; sign in and retry",
+    "expectedKind": "other",
+    "expectedResetsAt": null,
+    "source": "code",
+    "visibility": "public"
+  },
+  {
+    "harnessId": "codex",
+    "status": "failed",
+    "message": "You’ve hit your usage limit. Visit [redacted link] to purchase more credits or try again at Dec 2nd, 2026 4:23 PM.",
+    "expectedKind": "quota",
+    "expectedResetsAt": null,
+    "source": "code",
+    "visibility": "public"
+  },
+  {
+    "harnessId": "codex",
+    "status": "completed",
+    "message": "You've hit your usage limit.",
+    "expectedKind": "unknown",
+    "expectedResetsAt": null,
+    "source": "code",
+    "visibility": "public"
+  },
+  {
+    "harnessId": "codex",
+    "status": "failed",
+    "message": "",
+    "expectedKind": "unknown",
+    "expectedResetsAt": null,
+    "source": "code",
+    "visibility": "public"
+  },
+  {
+    "harnessId": "pi",
+    "status": "failed",
+    "message": "Pi assistant message failed",
+    "expectedKind": "unknown",
+    "expectedResetsAt": null,
+    "source": "code",
+    "visibility": "conditional"
+  },
+  {
+    "harnessId": "pi",
+    "status": "failed",
+    "message": "External Harness failed during execution",
+    "expectedKind": "unknown",
+    "expectedResetsAt": null,
+    "source": "code",
+    "visibility": "public"
+  },
+  {
+    "harnessId": "antigravity",
+    "status": "completed",
+    "message": "⚠ RESOURCE_EXHAUSTED (code 429): Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 42m31s.",
+    "expectedKind": "quota",
+    "expectedResetsAt": null,
+    "source": "observed",
+    "visibility": "public"
+  },
+  {
+    "harnessId": "antigravity",
+    "status": "failed",
+    "message": "Antigravity refused the prompt",
+    "expectedKind": "other",
+    "expectedResetsAt": null,
+    "source": "code",
+    "visibility": "conditional"
+  },
+  {
+    "harnessId": "antigravity",
+    "status": "failed",
+    "message": "External Harness failed during execution",
+    "expectedKind": "unknown",
+    "expectedResetsAt": null,
+    "source": "code",
+    "visibility": "public"
+  },
+  {
+    "harnessId": "workbuddy",
+    "status": "failed",
+    "message": "WorkBuddy: Native Turn stopped: unknown (no native outcome)",
+    "expectedKind": "unknown",
+    "expectedResetsAt": null,
+    "source": "code",
+    "visibility": "conditional"
+  },
+  {
+    "harnessId": "workbuddy",
+    "status": "failed",
+    "message": "External Harness failed during execution",
+    "expectedKind": "unknown",
+    "expectedResetsAt": null,
+    "source": "code",
+    "visibility": "public"
+  },
+  {
+    "harnessId": "deepseek-harness",
+    "status": "failed",
+    "message": "DeepSeek Harness Turn ended with 'blocked'",
+    "expectedKind": "unknown",
+    "expectedResetsAt": null,
+    "source": "code",
+    "visibility": "conditional"
+  },
+  {
+    "harnessId": "deepseek-harness",
+    "status": "failed",
+    "message": "DeepSeek Harness returned an invalid Turn outcome",
+    "expectedKind": "other",
+    "expectedResetsAt": null,
+    "source": "code",
+    "visibility": "internal"
+  },
+  {
+    "harnessId": "deepseek-harness",
+    "status": "failed",
+    "message": "External Harness failed during execution",
+    "expectedKind": "unknown",
+    "expectedResetsAt": null,
+    "source": "code",
+    "visibility": "public"
+  }
+]
