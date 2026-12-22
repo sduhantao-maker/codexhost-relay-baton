@@ -55,6 +55,10 @@ export function mount(root: HTMLElement, api: PageApi): () => void {
   let tab: Tab = "chains";
   let snapshot: StateSnapshot | undefined;
   let health: HealthReading | undefined;
+  // W24 (design §14): the local time at which the call was made that brought what `health` last took in (health.get, or
+  // state.get merged in). Its age is judged at that moment, so neither the time its answer is handled nor drawing the page
+  // again later ages it.
+  let healthIssuedAt = 0;
   let failures = 0;
   let stateUnavailable = false;
   let openMenu: string | undefined;
@@ -238,7 +242,7 @@ export function mount(root: HTMLElement, api: PageApi): () => void {
     }
     panel.setAttribute("aria-labelledby", `rb-tab-${tab}`);
     panel.setAttribute("aria-busy", String(busy));
-    const summary = healthSummary(health, failures, Date.now(), lang);
+    const summary = healthSummary(health, failures, healthIssuedAt, lang);
     const unavailable = notReady();
     status.replaceChildren(renderStatus(doc, lang, snapshot, summary, busy || unavailable, switching, toggleRelay));
     if (dialog && (unavailable || enableRevision !== snapshot?.settingsRevision || snapshot?.settings.enabled ||
@@ -307,6 +311,7 @@ export function mount(root: HTMLElement, api: PageApi): () => void {
   async function refresh(passive = false): Promise<boolean> {
     const current = ++request;
     try {
+      const issuedAt = Date.now();
       const result = await invoke(RPC_METHODS.stateGet, undefined);
       if (stopped || current !== request) return false;
       if (!("ok" in result)) throw new Error("State unavailable");
@@ -333,6 +338,7 @@ export function mount(root: HTMLElement, api: PageApi): () => void {
           monitoring: snapshot.settings.enabled,
         };
       }
+      healthIssuedAt = issuedAt;
       render();
       return true;
     } catch {
@@ -381,6 +387,7 @@ export function mount(root: HTMLElement, api: PageApi): () => void {
       if ("ok" in result) {
         snapshot = applyWrite(snapshot, result.ok);
         if (!await refresh()) {
+          // Only the switch changed. Nothing new was read, so the time of the call stays (W24).
           if (health) health = { ...health, monitoring: snapshot.settings.enabled };
           notice(t("修改已保存，未能刷新其他状态。", "Changes were saved. The rest of the page could not be refreshed."));
         }
@@ -488,6 +495,7 @@ export function mount(root: HTMLElement, api: PageApi): () => void {
     if (polling || stopped || !isVisible()) return;
     polling = true;
     try {
+      const issuedAt = Date.now();
       const result = await invoke(RPC_METHODS.healthGet, undefined);
       if (stopped || !isVisible()) return;
       if (!("ok" in result)) throw new Error("Health check rejected");
@@ -495,7 +503,8 @@ export function mount(root: HTMLElement, api: PageApi): () => void {
       const previousStatus = health?.health;
       failures = 0;
       health = result.ok;
-      const messages = healthSummary(health, failures, Date.now(), lang).messages;
+      healthIssuedAt = issuedAt;
+      const messages = healthSummary(health, failures, healthIssuedAt, lang).messages;
       if (wasNotReady !== notReady() || previousStatus !== health.health || healthBanner.textContent !== messages.join("")) render();
       if (!busy && !editingField()) await refresh(true);
       else refreshPending = true;

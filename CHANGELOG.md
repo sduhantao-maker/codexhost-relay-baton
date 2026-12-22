@@ -4,6 +4,10 @@ Mostly in English, with a Chinese version of 0.3.0. 以英文为主，0.3.0 附�
 
 Versions before 0.3.0 were used on the author's own computer and were not published. 0.3.0 is the first public release. Dates are in 2026.
 
+## 0.3.1 (2026-12-22)
+
+- **No false "monitoring has stopped" notice.** The notice at the bottom right of the CodexHost window and the plugin page could not always fetch a new status reading. When that happened, they compared the old reading with the current time. After more than 90 seconds in the background, for example on a phone, CodexHost could then show "Relay Baton monitoring has stopped." while monitoring was running. Now the age of a reading is measured at the moment it was requested. A failed request does not change the notice. Three failed requests in a row still show that the backend is not responding.
+
 ## 0.3.0 (2026-12-20)
 
 - **The question says why it asks.** The confirmation card, the Records tab and the system notification tell a simulated failure, a rate limit and an exhausted quota apart. A simulated failure carries a "Simulated" label on the card. The notification that precedes the grace period says why as well, and so does the first message to a parent conversation.

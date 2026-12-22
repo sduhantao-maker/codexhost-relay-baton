@@ -69,7 +69,7 @@ it("declares a manifest matching the host v2 schema, with the fields the market 
   expect(manifest).toEqual({
     manifestVersion: 2,
     id: "relay-baton",
-    version: "0.3.0",
+    version: "0.3.1",
     name: { en: "Relay Baton", "zh-CN": "接力棒" },
     author: "sduhantao-maker",
     repository: "https://github.com/sduhantao-maker/codexhost-relay-baton",

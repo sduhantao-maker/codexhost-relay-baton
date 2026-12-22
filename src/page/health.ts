@@ -11,7 +11,12 @@ export interface HealthSummary {
   messages: string[];
 }
 
-export function healthMessages(reading: HealthReading | undefined, failures: number, now: number, lang: Language): string[] {
+/**
+ * `issuedAt` is the local time at which the call was made that brought `reading`. The age of the heartbeat and of the last scan
+ * is judged at that moment, not when the answer is handled or the page is drawn, so a reading that has not been replaced keeps
+ * the verdict it got (W24, design §14).
+ */
+export function healthMessages(reading: HealthReading | undefined, failures: number, issuedAt: number, lang: Language): string[] {
   if (failures >= 3) return [tr(lang, "接力棒的后端没有响应", "The Relay Baton backend is not responding.")];
   if (!reading) return [];
   const status = {
@@ -28,14 +33,14 @@ export function healthMessages(reading: HealthReading | undefined, failures: num
   }[reading.health];
   const messages = status ? [status] : [];
   if (reading.health !== "loading" && (
-    now - reading.heartbeatAt > HEARTBEAT_STALE_AFTER_MS ||
-    (reading.monitoring && now - reading.lastScanAt > SCAN_STALE_AFTER_MS)
+    issuedAt - reading.heartbeatAt > HEARTBEAT_STALE_AFTER_MS ||
+    (reading.monitoring && issuedAt - reading.lastScanAt > SCAN_STALE_AFTER_MS)
   )) messages.push(tr(lang, "监视已停", "Monitoring has stopped."));
   return messages;
 }
 
-export function healthSummary(reading: HealthReading | undefined, failures: number, now: number, lang: Language): HealthSummary {
-  const messages = healthMessages(reading, failures, now, lang);
+export function healthSummary(reading: HealthReading | undefined, failures: number, issuedAt: number, lang: Language): HealthSummary {
+  const messages = healthMessages(reading, failures, issuedAt, lang);
   if (failures >= 3) {
     return { tone: "danger", shortText: tr(lang, "后端无响应", "Backend unresponsive"), messages };
   }

@@ -39,13 +39,18 @@ function readHealth(response: unknown): HealthReading | undefined {
   return { health: health as Health, heartbeatAt, lastScanAt, monitoring };
 }
 
-function noticeFor(reading: HealthReading | undefined, rejected: number): Notice | undefined {
+/**
+ * W24 (design §14): a reading is aged at the local time its call was made (`issuedAt`), never at the time its answer is handled
+ * or the notice is drawn. The backend answers after the call is made, so the age falls short of the true one by a round trip at
+ * most, and a backend that has really stopped is still told. A call that is rejected, brings no reading or has no answer yet
+ * leaves the verdict of the last reading as it was.
+ */
+function noticeFor(reading: HealthReading | undefined, issuedAt: number, rejected: number): Notice | undefined {
   if (rejected >= 3) return "unresponsive";
   if (!reading) return;
   if (reading.health !== "ok") return reading.health;
-  const now = Date.now();
-  if (now - reading.heartbeatAt > HEARTBEAT_STALE_AFTER_MS ||
-      (reading.monitoring && now - reading.lastScanAt > SCAN_STALE_AFTER_MS)) {
+  if (issuedAt - reading.heartbeatAt > HEARTBEAT_STALE_AFTER_MS ||
+      (reading.monitoring && issuedAt - reading.lastScanAt > SCAN_STALE_AFTER_MS)) {
     return "stopped";
   }
 }
@@ -85,13 +90,14 @@ export function installHealth(
   });
 
   let latest: HealthReading | undefined;
+  let latestIssuedAt = 0;
   let rejected = 0;
   let pending = false;
   let disposed = false;
   let timer: number | undefined;
 
   function render(): void {
-    const notice = noticeFor(latest, rejected);
+    const notice = noticeFor(latest, latestIssuedAt, rejected);
     if (!notice) {
       hint.remove();
       return;
@@ -120,10 +126,15 @@ export function installHealth(
     if (disposed || pending || doc.visibilityState !== "visible") return;
     pending = true;
     try {
+      const issuedAt = Date.now();
       const response = await api.backend.invoke(RPC_METHODS.healthGet);
       if (disposed) return;
       rejected = 0;
-      latest = readHealth(response) ?? latest;
+      const reading = readHealth(response);
+      if (reading) {
+        latest = reading;
+        latestIssuedAt = issuedAt;
+      }
     } catch {
       if (disposed) return;
       rejected++;

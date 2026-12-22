@@ -197,6 +197,169 @@ describe("page health and lifecycle", () => {
     expect(ui.find(".rb-status").textContent).toMatch(/运行中|已关闭/);
   });
 
+  // W24: the age of a reading is judged when its call was made (health.get, or state.get merged into it). Drawing the page
+  // again later, for whatever reason, must not age it by the time that has passed since.
+  /** A fresh reading, then a stay in the background longer than either age limit, then back in the foreground with no network. */
+  async function returnFromBackgroundOffline() {
+    const visibility = vi.spyOn(document, "visibilityState", "get").mockReturnValue("visible");
+    const snapshot = createDemoSnapshot("zh-CN");
+    snapshot.settings.enabled = true;
+    snapshot.heartbeatAt = Date.now();
+    snapshot.watching.lastScanAt = Date.now();
+    const ui = page = mountPage({ snapshot, locale: "zh-CN" });
+    await settle();
+    ui.tab("settings");
+    expect(ui.find(".rb-health").textContent).toBe("");
+
+    visibility.mockReturnValue("hidden");
+    document.dispatchEvent(new Event("visibilitychange"));
+    await vi.advanceTimersByTimeAsync(SCAN_STALE_AFTER_MS + 60_000);
+
+    // Only the methods listed here fail.
+    const offline = new Set<string>([RPC_METHODS.healthGet, RPC_METHODS.stateGet]);
+    ui.invoke.mockImplementation(async (method, params) => {
+      if (offline.has(method)) throw new Error("offline");
+      return ui.backend.invoke(method, params);
+    });
+    visibility.mockReturnValue("visible");
+    document.dispatchEvent(new Event("visibilitychange"));
+    await settle();
+    const healthCalls = () => ui.invoke.mock.calls.filter(([method]) => method === RPC_METHODS.healthGet);
+    expect(healthCalls()).toHaveLength(1);
+    return { ui, offline, healthCalls };
+  }
+
+  it("shows nothing for an old reading when health.get and state.get both fail on return, and no response on the third failure", async () => {
+    const { ui, offline, healthCalls } = await returnFromBackgroundOffline();
+    expect(ui.find(".rb-health").textContent).toBe("");
+
+    // A change made on the stale page is turned away as out of date, and the reload that follows fails too.
+    ui.invoke.mockImplementationOnce(async () => ({ error: { code: "STALE", message: "stale" } }));
+    ui.find<HTMLInputElement>('[data-focus="accent:amber"]').click();
+    await settle();
+    expect(ui.find(".rb-notice").textContent).toBe("已被别处修改，暂时无法刷新。");
+    expect(ui.find(".rb-health").textContent).toBe("");
+
+    ui.tab("records");
+    expect(ui.find(".rb-health").textContent).toBe("");
+
+    await vi.advanceTimersByTimeAsync(pollInterval);
+    expect(healthCalls()).toHaveLength(2);
+    expect(ui.find(".rb-health").textContent).toBe("");
+    await vi.advanceTimersByTimeAsync(pollInterval);
+    expect(healthCalls()).toHaveLength(3);
+    expect(ui.find(".rb-health").textContent).toBe("接力棒的后端没有响应");
+
+    // The backend answers again with a current heartbeat (the fake backend's own heartbeat does not move with the fake clock).
+    offline.clear();
+    ui.invoke.mockImplementationOnce(async () => ({
+      ok: { health: "ok", heartbeatAt: Date.now(), lastScanAt: Date.now(), monitoring: true },
+    }));
+    await vi.advanceTimersByTimeAsync(pollInterval);
+    expect(ui.find(".rb-health").textContent).toBe("");
+  });
+
+  it("shows nothing for an old reading when a saved change cannot be followed by a state reload", async () => {
+    const { ui } = await returnFromBackgroundOffline();
+    ui.find<HTMLInputElement>('[data-focus="accent:amber"]').click();
+    await settle();
+    expect(ui.find(".relay-baton-page").dataset.accent).toBe("amber");
+    expect(ui.find(".rb-notice").textContent).toBe("修改已保存，未能刷新其他状态。");
+    expect(ui.find(".rb-health").textContent).toBe("");
+  });
+
+  // Not to be lost with the change above: a heartbeat that really has stopped is still told from the readings health.get brings.
+  it("still says monitoring has stopped when health.get keeps bringing the same heartbeat, even with state.get failing", async () => {
+    vi.spyOn(document, "visibilityState", "get").mockReturnValue("visible");
+    const snapshot = createDemoSnapshot("zh-CN");
+    snapshot.settings.enabled = true;
+    snapshot.heartbeatAt = Date.now();
+    snapshot.watching.lastScanAt = Date.now();
+    const ui = page = mountPage({ snapshot, locale: "zh-CN" });
+    await settle();
+    ui.invoke.mockImplementation(async (method, params) => {
+      if (method === RPC_METHODS.stateGet) throw new Error("offline");
+      return ui.backend.invoke(method, params);
+    });
+
+    // The fake backend's heartbeat stays where it was. At 90 seconds it is at the limit, not past it.
+    await vi.advanceTimersByTimeAsync(HEARTBEAT_STALE_AFTER_MS);
+    expect(ui.find(".rb-health").textContent).toBe("");
+    await vi.advanceTimersByTimeAsync(pollInterval);
+    expect(ui.find(".rb-health").textContent).toBe("监视已停");
+  });
+
+  // W24 supplement 1: a reading is aged at the time its call was made. A call made before the page was hidden can be answered
+  // while the page is suspended, and the page handles the answer only after it returns. The stay is not the reading's age.
+  /** The relay is on and the first state.get gave a fresh reading. `stayInBackground` hides the page past both age limits and shows it again. */
+  async function mountWithFreshReading() {
+    const visibility = vi.spyOn(document, "visibilityState", "get").mockReturnValue("visible");
+    const snapshot = createDemoSnapshot("zh-CN");
+    snapshot.settings.enabled = true;
+    snapshot.heartbeatAt = Date.now();
+    snapshot.watching.lastScanAt = Date.now();
+    const ui = page = mountPage({ snapshot, locale: "zh-CN" });
+    await settle();
+    async function stayInBackground() {
+      visibility.mockReturnValue("hidden");
+      document.dispatchEvent(new Event("visibilitychange"));
+      await vi.advanceTimersByTimeAsync(SCAN_STALE_AFTER_MS + 60_000);
+      visibility.mockReturnValue("visible");
+      document.dispatchEvent(new Event("visibilitychange"));
+      await settle();
+    }
+    return { ui, stayInBackground };
+  }
+
+  it("shows nothing when health.get, called before a long background stay, is answered only after the page returns", async () => {
+    const { ui, stayInBackground } = await mountWithFreshReading();
+    const healthCalls = () => ui.invoke.mock.calls.filter(([method]) => method === RPC_METHODS.healthGet);
+    const answer = Promise.withResolvers<unknown>();
+    let issuedAt = 0;
+    ui.invoke.mockImplementationOnce(() => {
+      issuedAt = Date.now();
+      return answer.promise;
+    });
+    await vi.advanceTimersByTimeAsync(pollInterval);
+    expect(healthCalls()).toHaveLength(1);
+
+    // The call is still out when the page returns, so the page makes no new one.
+    await stayInBackground();
+    expect(healthCalls()).toHaveLength(1);
+    expect(ui.find(".rb-health").textContent).toBe("");
+
+    // The state.get that follows the answer fails, so the banner shows what this one reading says and nothing more.
+    ui.invoke.mockRejectedValueOnce(new Error("offline"));
+    answer.resolve({ ok: { health: "ok", heartbeatAt: issuedAt, lastScanAt: issuedAt, monitoring: true } });
+    await settle();
+    expect(ui.find(".rb-health").textContent).toBe("");
+  });
+
+  it("shows nothing when state.get, called before a long background stay, is answered only after the page returns", async () => {
+    const { ui, stayInBackground } = await mountWithFreshReading();
+    const answer = Promise.withResolvers<unknown>();
+    let issuedAt = 0;
+    // The poll's health.get is answered at once. The state.get that follows it is the call that is left out.
+    ui.invoke.mockImplementation(async (method, params) => {
+      if (method === RPC_METHODS.stateGet && issuedAt === 0) {
+        issuedAt = Date.now();
+        return answer.promise;
+      }
+      return ui.backend.invoke(method, params);
+    });
+    await vi.advanceTimersByTimeAsync(pollInterval);
+    expect(issuedAt).not.toBe(0);
+
+    await stayInBackground();
+    expect(ui.find(".rb-health").textContent).toBe("");
+
+    // The snapshot the backend had when the call was made.
+    const sent = ui.backend.snapshot;
+    answer.resolve({ ok: { ...sent, heartbeatAt: issuedAt, watching: { ...sent.watching, lastScanAt: issuedAt } } });
+    await settle();
+    expect(ui.find(".rb-health").textContent).toBe("");
+  });
+
   it("uses roving tab focus and follows the host locale, color scheme and reduced-motion styles", async () => {
     const ui = page = mountPage();
     await settle();

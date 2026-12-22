@@ -35,6 +35,15 @@ async function setVisibility(value: boolean): Promise<void> {
   await vi.advanceTimersByTimeAsync(0);
 }
 
+/** W24: a reading that was fresh when it arrived, then the page stays hidden for longer than either age limit. */
+async function startAndStayInBackground(): Promise<void> {
+  await start();
+  expect(message()).toBe("");
+  await setVisibility(false);
+  await vi.advanceTimersByTimeAsync(SCAN_STALE_AFTER_MS + 1_000);
+  expect(invoke).toHaveBeenCalledTimes(1);
+}
+
 beforeEach(() => {
   vi.useFakeTimers();
   vi.setSystemTime(now);
@@ -108,6 +117,89 @@ it("keeps the last known warning through brief rejections and fulfilled error pa
   invoke.mockResolvedValueOnce({ ok: { health: "sample private content", heartbeatAt: now, lastScanAt: now } });
   await nextPoll();
   expect(message()).toBe(warning);
+});
+
+// W24: the age of a reading is judged when its call was made. A call that brings no new reading must not
+// age the old one by the time that has passed since, or coming back from the background would say "stopped".
+it("shows nothing when the first call after a long background stay is rejected, nor when a fresh reading follows", async () => {
+  await startAndStayInBackground();
+  invoke.mockRejectedValueOnce(new Error("sample private content"));
+  await setVisibility(true);
+  expect(message()).toBe("");
+
+  await nextPoll();
+  expect(message()).toBe("");
+});
+
+it.each([
+  ["an error result", { error: { code: "TIMEOUT", message: "sample private content" } }],
+  ["an unreadable reading", { ok: { health: "sample private content", heartbeatAt: now, lastScanAt: now } }],
+])("shows nothing when the first call after a long background stay returns %s", async (_name, response) => {
+  await startAndStayInBackground();
+  invoke.mockResolvedValueOnce(response);
+  await setVisibility(true);
+  expect(message()).toBe("");
+
+  await nextPoll();
+  expect(message()).toBe("");
+});
+
+it("shows no response on the third rejection after a long background stay, not on the first two", async () => {
+  await startAndStayInBackground();
+  invoke.mockRejectedValue(new Error("sample private content"));
+  await setVisibility(true);
+  expect(message()).toBe("");
+  await nextPoll();
+  expect(message()).toBe("");
+  await nextPoll();
+  expect(message()).toBe("Relay Baton's backend is not responding.");
+
+  invoke.mockImplementation(async () => reading("ok"));
+  await nextPoll();
+  expect(message()).toBe("");
+});
+
+it("keeps saying monitoring has stopped for a reading that was already stale when it arrived, through a rejection", async () => {
+  invoke.mockImplementationOnce(async () => reading("ok", Date.now() - HEARTBEAT_STALE_AFTER_MS - 1));
+  await start();
+  expect(message()).toBe("Relay Baton monitoring has stopped.");
+
+  invoke.mockRejectedValueOnce(new Error("sample private content"));
+  await nextPoll();
+  expect(message()).toBe("Relay Baton monitoring has stopped.");
+
+  await nextPoll();
+  expect(message()).toBe("");
+});
+
+// W24 supplement 1: a reading is aged at the time its call was made. A call made before the page was hidden can be answered
+// while the page is suspended, and the page handles the answer only after it returns. The stay is not the reading's age.
+it("shows nothing for a reading whose call was made before a long background stay and is handled only after it", async () => {
+  await start();
+  expect(message()).toBe("");
+
+  const answer = Promise.withResolvers<unknown>();
+  let issuedAt = 0;
+  invoke.mockImplementationOnce(() => {
+    issuedAt = Date.now();
+    return answer.promise;
+  });
+  await nextPoll();
+  expect(invoke).toHaveBeenCalledTimes(2);
+
+  await setVisibility(false);
+  await vi.advanceTimersByTimeAsync(SCAN_STALE_AFTER_MS + 1_000);
+  await setVisibility(true);
+  expect(invoke).toHaveBeenCalledTimes(2);
+
+  // The heartbeat and the scan the backend had when the call was made.
+  answer.resolve(reading("ok", issuedAt, issuedAt));
+  await vi.advanceTimersByTimeAsync(0);
+  expect(message()).toBe("");
+
+  await nextPoll();
+  expect(invoke).toHaveBeenCalledTimes(3);
+  expect(message()).toBe("");
 });
 
 it.each([
