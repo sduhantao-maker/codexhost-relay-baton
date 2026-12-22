@@ -13,6 +13,7 @@ import type {
 } from "../../src/core/ports.js";
 import type { RpcMethod, RpcParams, RpcReturns, RpcSuccess } from "../../src/core/rpc.js";
 import type { BackendContext, HostActivity } from "../../src/host/types.js";
+import { createLinksStore, type LinksStore } from "../../src/node/links-store.js";
 import { createStore } from "../../src/node/store.js";
 
 export const NOW = Date.UTC(2026, 0, 1);
@@ -591,6 +592,11 @@ export async function fixture(options: FixtureOptions = {}) {
   let latest: PersistedState | undefined;
   // Use the real atomic store for crash tests. The load-pressure test isolates state logic in memory.
   const disk = createStore(dataDir);
+  const diskLinks = createLinksStore(dataDir);
+  const linksStore: LinksStore = {
+    readLinks: () => clock.trackDisk(diskLinks.readLinks()),
+    writeLinks: (snapshot) => clock.trackDisk(diskLinks.writeLinks(snapshot)),
+  };
   let memory: PersistedState = {
     version: 1, revision: 0, chains: [{ ...fixtureChain, steps: [] }], runs: [], pools: {}, poolCounter: 0, handled: {}, incidents: [],
   };
@@ -635,7 +641,7 @@ export async function fixture(options: FixtureOptions = {}) {
     active?.stop();
     handlers.clear();
     active = activate(ctx, {
-      clock, api: host, store, workspace, homeDir, registerGuards: options.registerGuards ?? false,
+      clock, api: host, store, linksStore, workspace, homeDir, registerGuards: options.registerGuards ?? false,
       language: options.language ?? "en",
       ...(options.threadRoles === undefined ? {} : { threadRoles: options.threadRoles }),
       hostLog: {

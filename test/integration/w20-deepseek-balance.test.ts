@@ -1,3 +1,4 @@
+import { readdirSync } from "node:fs";
 import { readdir, readFile } from "node:fs/promises";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
@@ -583,10 +584,16 @@ describe("W20: what the relay writes to disk stays readable by test.8 (9ad68fa),
     expect(saved.pools[ID]).toMatchObject({ noAutoRecovery: true });
     expect(Object.keys(saved.pools[ID]!).sort()).toEqual(["exhaustedAt", "noAutoRecovery", "retryAt", "tries", "version"]);
     expect(Object.keys(saved).sort()).toEqual(["chains", "handled", "incidents", "poolCounter", "pools", "revision", "runs", "version"]);
-    // The store of this version reads it as the store of the last one would, and nothing else is in the folder but the log.
+    // The store of this version reads it as the store of the last one would, and nothing else is in the folder but links.json (W26) and the log.
     expect((await createStore(f.dataDir).readState()).runs).toHaveLength(1);
-    const files = await readdir(f.dataDir);
-    expect(files.filter((name) => name !== "state.json")).toEqual(files.filter((name) => name.startsWith("backend.log")));
+    let files: string[] = [];
+    await eventually(() => {
+      files = readdirSync(f.dataDir);
+      expect(files.some((name) => name.endsWith(".tmp"))).toBe(false);
+    });
+    expect(files.filter((name) => name !== "state.json" && name !== "links.json")).toEqual(
+      files.filter((name) => name.startsWith("backend.log")),
+    );
   });
 
   it("never puts the new rule in an incident, because it only ever gives quota", async () => {

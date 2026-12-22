@@ -1,6 +1,10 @@
 import { THREAD_LINKS_EVENT, THREAD_LINKS_REQUEST_EVENT } from "../core/links.js";
 import type { RelayThreadLinksV1 } from "../core/links.js";
-import { DESKTOP_LINKS_POLL_INTERVAL_MS, WEB_LINKS_POLL_INTERVAL_MS } from "../core/limits.js";
+import {
+  DESKTOP_LINKS_POLL_INTERVAL_MS,
+  LINKS_INITIAL_RETRY_BACKOFF_MS,
+  WEB_LINKS_POLL_INTERVAL_MS,
+} from "../core/limits.js";
 import { OPEN_THREAD_EVENT, RPC_METHODS } from "../core/rpc.js";
 import type { OpenThreadDetail } from "../core/rpc.js";
 import type { WebApi } from "../host/types.js";
@@ -10,9 +14,23 @@ import { canonicalThreadLinks, createEmptyThreadLinks, validateThreadLinks } fro
 
 // A desktop script reload evaluates a new bundle in the same document.
 const activationKey = Symbol.for("relay-baton:frontend");
+// W26 (§11.3). Survives unload/reactivation on the same document; updated only from backend reads, never by unload clears.
+const lastSnapshotKey = Symbol.for("relay-baton:last-thread-links");
 type ActivationDocument = Document & {
   [activationKey]?: { dispose?: () => void; read?: Promise<void> };
+  [lastSnapshotKey]?: string;
 };
+
+function readRememberedSnapshot(doc: ActivationDocument): RelayThreadLinksV1 | undefined {
+  const stored = doc[lastSnapshotKey];
+  if (typeof stored !== "string") return;
+  try {
+    const snapshot = validateThreadLinks(JSON.parse(stored));
+    return snapshot && snapshot.links.length > 0 ? snapshot : undefined;
+  } catch {
+    return;
+  }
+}
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {
   if (typeof value !== "object" || value === null) return false;
@@ -43,6 +61,9 @@ export function activateFrontend(
   let active = true;
   let reading = false;
   let reread = false;
+  let hasSucceeded = false;
+  let retryIndex = 0;
+  let retryTimer: number | undefined;
   let lastSnapshot: string | undefined;
   let lastRevision: string | undefined;
   let pollTimer: number | undefined;
@@ -69,42 +90,77 @@ export function activateFrontend(
   const releaseState = () => {
     if (!state.dispose && !state.read && doc[activationKey] === state) delete doc[activationKey];
   };
+  const cancelRetry = () => {
+    if (retryTimer === undefined) return;
+    view.clearTimeout(retryTimer);
+    retryTimer = undefined;
+  };
+  const stopPolling = () => {
+    if (pollTimer === undefined) return;
+    view.clearInterval(pollTimer);
+    pollTimer = undefined;
+  };
+  const pollInterval = platform === "web" ? WEB_LINKS_POLL_INTERVAL_MS : DESKTOP_LINKS_POLL_INTERVAL_MS;
+  const startPolling = () => {
+    if (pollTimer === undefined) pollTimer = view.setInterval(requestRead, pollInterval);
+  };
+  const scheduleRetry = () => {
+    if (!active || hasSucceeded || retryTimer !== undefined) return;
+    const delay = LINKS_INITIAL_RETRY_BACKOFF_MS[retryIndex] ?? LINKS_INITIAL_RETRY_BACKOFF_MS[0];
+    retryIndex = Math.min(retryIndex + 1, LINKS_INITIAL_RETRY_BACKOFF_MS.length - 1);
+    retryTimer = view.setTimeout(() => {
+      retryTimer = undefined;
+      requestRead();
+    }, delay);
+  };
 
-  async function readSnapshot() {
-    if (!active) return;
+  async function readSnapshot(): Promise<boolean> {
+    if (!active) return false;
     reread = false;
     try {
       const result = await api.backend.invoke(RPC_METHODS.threadLinksGet);
-      if (!active || !result || typeof result !== "object" || !("ok" in result)) return;
+      if (!active || !result || typeof result !== "object" || !("ok" in result)) return false;
       const snapshot = validateThreadLinks(result.ok);
-      if (!snapshot) return;
+      if (!snapshot) return false;
       const json = canonicalThreadLinks(snapshot);
+      hasSucceeded = true;
+      cancelRetry();
+      doc[lastSnapshotKey] = json;
       if (json !== lastSnapshot) {
         lastSnapshot = json;
         publish(snapshot);
       }
+      if (active && doc.visibilityState === "visible") startPolling();
+      return true;
     } catch {
-      // The next trigger retries, and the last successful snapshot stays available.
+      // Initial reads back off quickly until the first valid snapshot; later errors wait for the normal poll.
+      return false;
     }
   }
 
   async function read() {
+    let succeeded = false;
     while (state.read) await state.read;
     if (active) {
-      state.read = Promise.resolve().then(readSnapshot);
-      await state.read;
+      const attempt = Promise.resolve().then(readSnapshot);
+      state.read = attempt.then(() => undefined);
+      succeeded = await attempt;
       delete state.read;
       releaseState();
     }
     reading = false;
-    if (active && reread) {
+    if (!active) return;
+    if (reread) {
       reread = false;
       requestRead();
+    } else if (!succeeded && !hasSucceeded) {
+      scheduleRetry();
     }
   }
 
   function requestRead() {
     if (!active) return;
+    cancelRetry();
     if (reading) {
       reread = true;
       return;
@@ -113,21 +169,11 @@ export function activateFrontend(
     void read();
   }
 
-  const stopPolling = () => {
-    if (pollTimer === undefined) return;
-    view.clearInterval(pollTimer);
-    pollTimer = undefined;
-  };
-
-  const pollInterval = platform === "web" ? WEB_LINKS_POLL_INTERVAL_MS : DESKTOP_LINKS_POLL_INTERVAL_MS;
-  const startPolling = () => {
-    if (pollTimer === undefined) pollTimer = view.setInterval(requestRead, pollInterval);
-  };
   const onVisibilityChange = () => {
     if (doc.visibilityState !== "visible") {
       stopPolling();
     } else if (pollTimer === undefined) {
-      startPolling();
+      if (hasSucceeded) startPolling();
       requestRead();
     }
   };
@@ -138,6 +184,7 @@ export function activateFrontend(
     doc.removeEventListener("visibilitychange", onVisibilityChange);
     view.removeEventListener(OPEN_THREAD_EVENT, onOpenThread);
     api.signal.removeEventListener("abort", dispose);
+    cancelRetry();
     stopPolling();
     stopStorage?.();
     stopHealth?.();
@@ -164,7 +211,12 @@ export function activateFrontend(
       return dispose;
     }
   }
-  if (doc.visibilityState === "visible") startPolling();
+  const remembered = readRememberedSnapshot(doc);
+  if (remembered) {
+    lastSnapshot = canonicalThreadLinks(remembered);
+    publish(remembered);
+    if (!active) return dispose;
+  }
   requestRead();
   stopHealth = installHealth(api, doc, mountHealth);
   if (!active) stopHealth();

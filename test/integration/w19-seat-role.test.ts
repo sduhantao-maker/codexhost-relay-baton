@@ -1,5 +1,6 @@
+import { readdirSync } from "node:fs";
 import { createServer, type Server, type ServerResponse } from "node:http";
-import { readdir, readFile } from "node:fs/promises";
+import { readFile } from "node:fs/promises";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { HOST_READ_TIMEOUT_MS } from "../../src/core/limits.js";
@@ -7,7 +8,7 @@ import type { Chain, PersistedState } from "../../src/core/model.js";
 import type { DelegateStartRequest, GroupSeat } from "../../src/core/ports.js";
 import { createHostApi } from "../../src/node/external-api.js";
 import { createStore } from "../../src/node/store.js";
-import { deferred, fixture, groupTurnText, NOW, QUOTA } from "./fixture.js";
+import { deferred, eventually, fixture, groupTurnText, NOW, QUOTA } from "./fixture.js";
 import type { Fixture } from "./fixture.js";
 import { advanceUntil, MEMBER, ROOM } from "./g2-fixture.js";
 import { matchesTest7StateSchema } from "./state-schema.js";
@@ -404,7 +405,13 @@ describe("W19 (D24) group seat roleSlug on relay start", () => {
     await expect(createStore(f.dataDir).readState()).resolves.toMatchObject({
       runs: [expect.objectContaining({ state: "running", group: expect.objectContaining({ seatedThreadId: SECOND }) })],
     });
-    const files = await readdir(f.dataDir);
-    expect(files.filter((name) => name !== "state.json")).toEqual(files.filter((name) => name.startsWith("backend.log")));
+    let files: string[] = [];
+    await eventually(() => {
+      files = readdirSync(f.dataDir);
+      expect(files.some((name) => name.endsWith(".tmp"))).toBe(false);
+    });
+    expect(files.filter((name) => name !== "state.json" && name !== "links.json")).toEqual(
+      files.filter((name) => name.startsWith("backend.log")),
+    );
   });
 });

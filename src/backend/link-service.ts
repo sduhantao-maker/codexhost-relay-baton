@@ -4,13 +4,22 @@ import {
   LINKS_REVISION_RETRY_MS,
   MAX_LINK_TITLE_CODE_UNITS,
 } from "../core/limits.js";
+import type { RelayThreadLinksV1 } from "../core/links.js";
 import type { RelayRun } from "../core/model.js";
+import type { PackageLanguage } from "../core/package.js";
 import type { Clock, HostApi, HostConnection, ListedThread, ThreadResultView } from "../core/ports.js";
 import { displayTitle } from "../core/title.js";
 import { guard } from "../node/guard.js";
 import { repeat, type BackendLog } from "./background.js";
 import { ThreadLinks } from "./links.js";
 import { ReadPriority, Scheduler } from "./scheduler.js";
+
+function errorCategoryOf(error: unknown): string {
+  const code: unknown = typeof error === "object" && error !== null && "code" in error ? error.code : undefined;
+  if (typeof code === "string" && /^[A-Za-z0-9._-]{1,64}$/u.test(code)) return code;
+  if (error instanceof Error && /^[A-Za-z_$][A-Za-z0-9_$]{0,63}$/u.test(error.name)) return error.name;
+  return "UNKNOWN";
+}
 
 interface LinkOptions {
   clock: Clock;
@@ -19,6 +28,9 @@ interface LinkOptions {
   connection(): HostConnection;
   readRevision(): string;
   writeRevision(revision: string): Promise<void>;
+  /** W26 (§11.2, §16). Persists the latest snapshot whenever ThreadLinks's revision changes. */
+  writeSnapshot?(snapshot: RelayThreadLinksV1): Promise<void>;
+  language?: PackageLanguage;
   log: BackendLog;
   /**
    * §11.6. Told when the set of present or withdrawn links may have changed (`pass` false), and at the end of every
@@ -29,26 +41,39 @@ interface LinkOptions {
 }
 
 export class LinkService {
-  readonly links = new ThreadLinks((title) => displayTitle(title, MAX_LINK_TITLE_CODE_UNITS));
+  readonly links: ThreadLinks;
   #folders = new Map<string, Set<string>>();
   #endpoints = new Set<string>();
   #missing = new Map<string, number>();
   #lastRead = new Map<string, number>();
   #observations = 0;
+  #initialized = false;
   #stopPolling: (() => void) | undefined;
   #cancelWrite: (() => void) | undefined;
   #writing = false;
+  #lastWriteRevision: string;
+  #writingSnapshot = false;
+  #snapshotQueued = false;
   #folderScans = new Set<string>();
   readonly #scanFolder: (cwd: string, ids: Set<string>) => Promise<unknown>;
 
   constructor(private readonly options: LinkOptions) {
+    this.links = new ThreadLinks((title) => displayTitle(title, MAX_LINK_TITLE_CODE_UNITS), options.language);
+    this.#lastWriteRevision = this.links.revision;
     this.#scanFolder = guard("linksFolder", (cwd, ids) => this.#scan(cwd, ids), { log: options.log });
+  }
+
+  /** W26 (§11.2). Seed the snapshot read from links.json before the first setRuns call. */
+  restore(snapshot: RelayThreadLinksV1): void {
+    const revision = this.links.restoreSnapshot(snapshot);
+    if (revision !== undefined) this.#lastWriteRevision = revision;
   }
 
   start(): void {
     const { clock, log } = this.options;
     this.#stopPolling ??= repeat(clock, LINKS_ENDPOINT_CHECK_INTERVAL_MS, "linksRefresh", () => this.#refresh(), log);
     this.#queueRevision();
+    this.#queueSnapshotWrite();
   }
 
   stop(): void {
@@ -70,7 +95,8 @@ export class LinkService {
         endpoints.add(threadId);
       }
     }
-    if (next.size === 0 && this.#folders.size === 0) return;
+    if (this.#initialized && next.size === 0 && this.#folders.size === 0) return;
+    this.#initialized = true;
     const changed: string[] = [];
     for (const [cwd, ids] of next) {
       const previous = this.#folders.get(cwd);
@@ -83,6 +109,7 @@ export class LinkService {
     for (const id of this.#missing.keys()) if (!endpoints.has(id)) this.#missing.delete(id);
     for (const id of this.#lastRead.keys()) if (!endpoints.has(id)) this.#lastRead.delete(id);
     this.#queueRevision();
+    this.#queueSnapshotWrite();
     for (const cwd of changed) void this.#scanFolder(cwd, next.get(cwd)!);
   }
 
@@ -91,6 +118,7 @@ export class LinkService {
     if (this.#endpoints.has(view.threadId)) this.#lastRead.set(view.threadId, ++this.#observations);
     this.links.observeRead(view);
     this.#queueRevision();
+    this.#queueSnapshotWrite();
   }
 
   noteMissing(threadId: string): void {
@@ -99,6 +127,7 @@ export class LinkService {
     this.#lastRead.delete(threadId);
     this.links.observeMissing(threadId);
     this.#queueRevision();
+    this.#queueSnapshotWrite();
     this.#linksChanged(false);
   }
 
@@ -154,9 +183,39 @@ export class LinkService {
       const preserveMetadata = new Set([...ids].filter((id) => (this.#lastRead.get(id) ?? 0) > requestedAt!));
       this.links.observeFolderList(cwd, [...rows.values()], { preserveMetadata });
       this.#queueRevision();
+      this.#queueSnapshotWrite();
       this.#linksChanged(false);
     } finally {
       this.#folderScans.delete(cwd);
+    }
+  }
+
+  #queueSnapshotWrite(): void {
+    if (!this.#stopPolling || !this.options.writeSnapshot || this.#writingSnapshot || this.#snapshotQueued
+      || this.links.revision === this.#lastWriteRevision) return;
+    this.#snapshotQueued = true;
+    queueMicrotask(() => {
+      this.#snapshotQueued = false;
+      if (!this.#stopPolling || !this.options.writeSnapshot || this.#writingSnapshot
+        || this.links.revision === this.#lastWriteRevision) return;
+      void this.#persistSnapshot();
+    });
+  }
+
+  async #persistSnapshot(): Promise<void> {
+    const write = this.options.writeSnapshot;
+    if (!write) return;
+    const revision = this.links.revision;
+    const snapshot = this.links.snapshot;
+    this.#lastWriteRevision = revision;
+    this.#writingSnapshot = true;
+    try {
+      await write(snapshot);
+    } catch (error) {
+      this.options.log({ taskName: "linksSnapshotWrite", errorCategory: errorCategoryOf(error) });
+    } finally {
+      this.#writingSnapshot = false;
+      this.#queueSnapshotWrite();
     }
   }
 

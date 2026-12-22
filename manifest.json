@@ -5,7 +5,7 @@
     "en": "Relay Baton",
     "zh-CN": "接力棒"
   },
-  "version": "0.3.1",
+  "version": "0.3.2",
   "description": {
     "en": "Continue a task in another conversation when an agent runs out of quota.",
     "zh-CN": "智能体额度用尽时，将任务交给另一个会话继续。"

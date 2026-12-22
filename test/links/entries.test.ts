@@ -40,8 +40,10 @@ beforeEach(() => {
   vi.spyOn(document, "visibilityState", "get").mockImplementation(() => visibility);
 });
 
-afterEach(() => {
+afterEach(async () => {
   for (const dispose of cleanup.reverse()) dispose();
+  await vi.advanceTimersByTimeAsync(0);
+  delete (document as unknown as Record<PropertyKey, unknown>)[Symbol.for("relay-baton:last-thread-links")];
   vi.useRealTimers();
   vi.restoreAllMocks();
 });
@@ -348,6 +350,150 @@ describe.each([{ platform: "desktop", period: 15_000 }, { platform: "web", perio
       await vi.advanceTimersByTimeAsync(period * 2);
       expect(fresh.readLinks).toHaveBeenCalledTimes(1);
       expect(snapshots).toEqual([empty, second, empty]);
+    });
+
+    const hungRead = () => {
+      const pending = Promise.withResolvers<unknown>();
+      cleanup.push(() => pending.resolve(undefined));
+      return pending.promise;
+    };
+
+    it("W26 immediately republishes the last non-empty snapshot on reactivation while the backend read is pending, answers requests with it, and skips duplicate dispatch when the read matches", async () => {
+      const snapshots = subscribe();
+      const firstHost = fakeHost(platform, first);
+      const disposeFirst = firstHost.start();
+      await settle();
+      expect(snapshots).toEqual([first]);
+
+      disposeFirst();
+      expect(snapshots).toEqual([first, empty]);
+
+      const pending = Promise.withResolvers<unknown>();
+      cleanup.push(() => pending.resolve(undefined));
+      const secondHost = fakeHost(platform, first);
+      secondHost.readLinks.mockReturnValueOnce(pending.promise);
+      secondHost.start();
+      // Synchronously republished on activation before the backend answers.
+      expect(snapshots).toEqual([first, empty, first]);
+
+      // Requests during the pending read resend the republished snapshot.
+      request();
+      expect(snapshots).toEqual([first, empty, first, first]);
+
+      // When the first read returns the exact same snapshot, no duplicate event is dispatched.
+      pending.resolve({ ok: first });
+      await settle();
+      expect(snapshots).toEqual([first, empty, first, first]);
+
+      // When a later read brings a changed snapshot, it dispatches normally.
+      secondHost.readLinks.mockResolvedValueOnce({ ok: second });
+      await vi.advanceTimersByTimeAsync(period);
+      expect(snapshots).toEqual([first, empty, first, first, second]);
+    });
+
+    it("W26 does not let the unload clear overwrite the remembered snapshot across repeated unloads", async () => {
+      const snapshots = subscribe();
+      const firstHost = fakeHost(platform, first);
+      const disposeFirst = firstHost.start();
+      await settle();
+      disposeFirst();
+
+      const secondHost = fakeHost(platform, first);
+      secondHost.readLinks.mockReturnValueOnce(hungRead());
+      const disposeSecond = secondHost.start();
+      expect(snapshots).toEqual([first, empty, first]);
+      disposeSecond();
+      expect(snapshots).toEqual([first, empty, first, empty]);
+
+      const thirdHost = fakeHost(platform, first);
+      thirdHost.readLinks.mockReturnValueOnce(hungRead());
+      thirdHost.start();
+      expect(snapshots).toEqual([first, empty, first, empty, first]);
+    });
+
+    it("W26 clears the remembered snapshot when the backend itself publishes an empty snapshot", async () => {
+      const snapshots = subscribe();
+      const firstHost = fakeHost(platform, first);
+      const disposeFirst = firstHost.start();
+      await settle();
+      disposeFirst();
+
+      // Reactivation republishes first, then backend returns empty and publishes it.
+      const secondHost = fakeHost(platform, empty);
+      const pending = Promise.withResolvers<unknown>();
+      cleanup.push(() => pending.resolve(undefined));
+      secondHost.readLinks.mockReturnValueOnce(pending.promise);
+      const disposeSecond = secondHost.start();
+      expect(snapshots).toEqual([first, empty, first]);
+      pending.resolve({ ok: empty });
+      await settle();
+      expect(snapshots).toEqual([first, empty, first, empty]);
+      disposeSecond();
+      expect(snapshots).toEqual([first, empty, first, empty, empty]);
+
+      // Next reactivation must not republish the old non-empty snapshot.
+      const thirdHost = fakeHost(platform, first);
+      thirdHost.readLinks.mockReturnValueOnce(hungRead());
+      thirdHost.start();
+      expect(snapshots).toEqual([first, empty, first, empty, empty]);
+    });
+
+    it("W26 retries a failed initial read with 1, 2, 4, 8, 16, 32s backoff across LOADING, error, timeout, and invalid replies, then restores normal polling after one success", async () => {
+      const snapshots = subscribe();
+      const firstHost = fakeHost(platform, first);
+      const disposeFirst = firstHost.start();
+      await settle();
+      disposeFirst();
+      snapshots.length = 0;
+
+      const retryHost = fakeHost(platform, second);
+      retryHost.readLinks
+        .mockResolvedValueOnce({ error: { code: "LOADING", message: "Loading" } })
+        .mockRejectedValueOnce(new Error("Host restarting"))
+        .mockResolvedValueOnce({ error: { code: "TIMEOUT", message: "Timed out" } })
+        .mockResolvedValueOnce({ ok: { version: 2 } })
+        .mockResolvedValueOnce({ error: { code: "LOADING", message: "Still loading" } })
+        .mockResolvedValueOnce({ error: { code: "LOADING", message: "Still loading" } })
+        .mockResolvedValueOnce({ error: { code: "LOADING", message: "Still loading" } })
+        .mockResolvedValueOnce({ ok: second });
+
+      const disposeRetry = retryHost.start();
+      expect(snapshots).toEqual([first]);
+      await settle();
+      expect(retryHost.readLinks).toHaveBeenCalledTimes(1);
+
+      for (const [index, delayMs] of [1_000, 2_000, 4_000, 8_000, 16_000, 32_000, 32_000].entries()) {
+        await vi.advanceTimersByTimeAsync(delayMs - 1);
+        expect(retryHost.readLinks).toHaveBeenCalledTimes(index + 1);
+        await vi.advanceTimersByTimeAsync(1);
+        expect(retryHost.readLinks).toHaveBeenCalledTimes(index + 2);
+      }
+      expect(snapshots).toEqual([first, second]);
+
+      // After one success, normal polling resumes and a later error does not re-enter the 1s retry backoff.
+      const callsAfterSuccess = retryHost.readLinks.mock.calls.length;
+      retryHost.readLinks.mockResolvedValueOnce({ error: { code: "LOADING", message: "Transient" } });
+      await vi.advanceTimersByTimeAsync(period);
+      expect(retryHost.readLinks).toHaveBeenCalledTimes(callsAfterSuccess + 1);
+      await vi.advanceTimersByTimeAsync(1_000);
+      expect(retryHost.readLinks).toHaveBeenCalledTimes(callsAfterSuccess + 1);
+
+      disposeRetry();
+    });
+
+    it("W26 cancels a scheduled initial retry on unload", async () => {
+      const host = fakeHost(platform, first);
+      host.readLinks
+        .mockResolvedValueOnce({ error: { code: "LOADING", message: "Loading" } })
+        .mockResolvedValueOnce({ error: { code: "LOADING", message: "Still loading" } });
+      const dispose = host.start();
+      await settle();
+      expect(host.readLinks).toHaveBeenCalledTimes(1);
+      await vi.advanceTimersByTimeAsync(1_000);
+      expect(host.readLinks).toHaveBeenCalledTimes(2);
+      dispose();
+      await vi.advanceTimersByTimeAsync(5_000);
+      expect(host.readLinks).toHaveBeenCalledTimes(2);
     });
   },
 );

@@ -1,5 +1,6 @@
+import { readdirSync } from "node:fs";
 import { createServer, type Server, type ServerResponse } from "node:http";
-import { readdir, readFile } from "node:fs/promises";
+import { readFile } from "node:fs/promises";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { ThreadRoles } from "../../src/backend/thread-roles.js";
@@ -8,7 +9,7 @@ import type { Chain } from "../../src/core/model.js";
 import type { DelegateStartRequest } from "../../src/core/ports.js";
 import { createHostApi } from "../../src/node/external-api.js";
 import { createStore } from "../../src/node/store.js";
-import { deferred, fixture, groupTurnText, NOW, QUOTA, WORK } from "./fixture.js";
+import { deferred, eventually, fixture, groupTurnText, NOW, QUOTA, WORK } from "./fixture.js";
 import type { Fixture } from "./fixture.js";
 import { advanceUntil, MEMBER, ROOM } from "./g2-fixture.js";
 import { matchesTest7StateSchema } from "./state-schema.js";
@@ -521,7 +522,13 @@ describe("W21 (D26) the persisted state does not change", () => {
     await expect(createStore(f.dataDir).readState()).resolves.toMatchObject({
       runs: [expect.objectContaining({ state: "running" })],
     });
-    const files = await readdir(f.dataDir);
-    expect(files.filter((name) => name !== "state.json")).toEqual(files.filter((name) => name.startsWith("backend.log")));
+    let files: string[] = [];
+    await eventually(() => {
+      files = readdirSync(f.dataDir);
+      expect(files.some((name) => name.endsWith(".tmp"))).toBe(false);
+    });
+    expect(files.filter((name) => name !== "state.json" && name !== "links.json")).toEqual(
+      files.filter((name) => name.startsWith("backend.log")),
+    );
   });
 });

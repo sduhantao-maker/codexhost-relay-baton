@@ -152,6 +152,17 @@ export const MAX_HANDOFF_LINK_TRIES = 2;
 /** §11.6. The most registrations one scan pass sends: a backend that has just started finds every link missing from its memory. */
 export const MAX_HANDOFF_BACKFILLS_PER_PASS = 16;
 export const LINKS_REVISION_RETRY_MS = 30 * SECOND_MS;
+/** W26 (§11.2, §16). Maximum UTF-8 byte size of the persisted links.json snapshot. */
+export const MAX_LINKS_BYTES = MIB;
+/** W26 (§11.3). Retry delays before an activation has read its first valid link snapshot. */
+export const LINKS_INITIAL_RETRY_BACKOFF_MS = [
+  1 * SECOND_MS,
+  2 * SECOND_MS,
+  4 * SECOND_MS,
+  8 * SECOND_MS,
+  16 * SECOND_MS,
+  32 * SECOND_MS,
+] as const;
 export const WEB_LINKS_POLL_INTERVAL_MS = 60 * SECOND_MS;
 export const DESKTOP_LINKS_POLL_INTERVAL_MS = 15 * SECOND_MS;
 export const MAX_SNAPSHOT_TERMINAL_RUNS = 50;

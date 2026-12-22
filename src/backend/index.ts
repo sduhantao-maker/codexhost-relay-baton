@@ -25,6 +25,7 @@ import { createHostApi } from "../node/external-api.js";
 import { guard, registerProcessGuards } from "../node/guard.js";
 import { createHostLogReader } from "../node/host-log.js";
 import { createKeepAwake } from "../node/keep-awake.js";
+import { createLinksStore, type LinksStore } from "../node/links-store.js";
 import { createNotifier } from "../node/notify.js";
 import { createStore, StoreError } from "../node/store.js";
 import { createWorkspaceProbe } from "../node/workspace.js";
@@ -51,6 +52,7 @@ export interface BackendOptions {
   clock?: Clock;
   api?: HostApi;
   store?: StateStore;
+  linksStore?: LinksStore;
   workspace?: WorkspaceProbe;
   hostLog?: HostLogReader;
   notifier?: Notifier;
@@ -289,8 +291,10 @@ export function activate(ctx: BackendContext, options: BackendOptions = {}) {
   });
   // §11.6: the hand-overs registered with the host follow the link list; the chain read is the review's question (§6.4).
   const hostHandoff = new HostHandoff({ api, connection: () => connection, operational, log });
+  // W26 (§11.2, §16): persist the latest published link snapshot so restarts keep confirmed links without waiting for folder lists.
+  const linksStore = options.linksStore ?? createLinksStore(ctx.dataDir);
   const links = new LinkService({
-    clock, api, scheduler, log, connection: () => connection,
+    clock, api, scheduler, log, language, connection: () => connection,
     onLinks: (threadLinks, pass) => hostHandoff.reconcile(threadLinks, pass),
     readRevision: () => settings.threadLinksRevision,
     writeRevision: (revision) => transactSettings(async () => {
@@ -298,6 +302,7 @@ export function activate(ctx: BackendContext, options: BackendOptions = {}) {
         await persistSettings({ ...settings, threadLinksRevision: revision }, { incrementRevision: false });
       }
     }),
+    writeSnapshot: (snapshot) => linksStore.writeLinks(snapshot),
   });
 
   const parentRelay = new ParentRelay({
@@ -636,6 +641,18 @@ export function activate(ctx: BackendContext, options: BackendOptions = {}) {
     settingsRevision = parsedRevision;
     nextSettingsRevision = parsedRevision;
     state = stored.value;
+    try {
+      const savedLinks = await linksStore.readLinks();
+      if (stopped || phase !== "loading") return;
+      if (savedLinks) links.restore(savedLinks);
+    } catch (error) {
+      if (stopped || phase !== "loading") return;
+      const code: unknown = typeof error === "object" && error !== null && "code" in error ? error.code : undefined;
+      const errorCategory = typeof code === "string" && /^[A-Za-z0-9._-]{1,64}$/u.test(code)
+        ? code
+        : error instanceof Error && /^[A-Za-z_$][A-Za-z0-9_$]{0,63}$/u.test(error.name) ? error.name : "UNKNOWN";
+      log({ taskName: "linksSnapshotRead", errorCategory });
+    }
     await transact(() => writeState(orchestrator.applySettings(state, settings)));
     if (stopped || phase !== "loading") return;
     await orchestrator.recover();
