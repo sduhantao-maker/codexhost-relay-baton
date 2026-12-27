@@ -47,10 +47,10 @@ const scenes = [
   { name: "18-card-custom-light", tab: "card", card: "custom", scheme: "light", width: 460 },
   { name: "19-card-custom-phone-dark", tab: "card", card: "custom", scheme: "dark", width: 390 },
   // W23 (D28): the four pictures of the market listing, the file names being their scene names. Two in Chinese and two in English, in
-  // both schemes, alternating: the chain page (one chain, as a new user sees it), the confirmation card with "Custom…" open, the records
+  // both schemes, alternating: the chain page (one chain, as a new user sees it), the confirmation card with "Choose another" open, the records
   // page and the settings page. Drawn from the same fictional data as every scene above.
   { name: "chains-zh-dark", market: true, tab: "chains", scheme: "dark", single: true },
-  { name: "ask-custom-en-light", market: true, tab: "card", card: "custom", scheme: "light", locale: "en", width: 460 },
+  { name: "ask-en-light", market: true, tab: "card", card: "choices", scheme: "light", locale: "en", width: 460 },
   { name: "records-zh-light", market: true, tab: "records", scheme: "light" },
   { name: "settings-en-dark", market: true, tab: "settings", scheme: "dark", locale: "en" },
 ].map((scene) => ({ locale: "zh-CN", width: 1180, ...scene }));
@@ -424,6 +424,13 @@ async function prepareCard(scene, send, evaluate) {
     assert.equal(await evaluate(`document.querySelector('${row} [data-ask-simulated]') === null`), true);
     assert.match(await meta(), en ? /Claude Code · lark-mid rate limited, resets ~\d{2}:\d{2}/u : /Claude Code · lark-mid 限流，约 \d{2}:\d{2} 恢复/u);
     await click(evaluate, '[data-ask-choose="demo-ask"]');
+  }
+  if (scene.card === "choices") {
+    // W27: the answer that carries on in the original conversation stands above the list. The card is shown from its top.
+    assert.match(await evaluate(`document.querySelector('[data-ask-resume="demo-ask"]').textContent`),
+      en ? /Continue here once quota is back\s*~\d{2}:\d{2}/u : /恢复后在原对话继续\s*约 \d{2}:\d{2}/u);
+    await evaluate('for (const el of document.querySelectorAll(".rb-ask-card, .rb-ask-card *")) el.scrollTop = 0');
+  } else if (scene.card === "custom") {
     await click(evaluate, '[data-ask-custom="demo-ask"]');
     await until(evaluate, 'document.querySelector("[data-custom-step]") !== null', "the custom form");
     await evaluate(`(() => { const box = document.querySelector('[data-custom-field="agent"]'); box.value = "claude-code"; box.dispatchEvent(new Event("change", { bubbles: true })); })()`);

@@ -10,8 +10,8 @@ interface Scene {
   tab: "chains" | "records" | "settings";
   /** D27: a relay waits for the user's answer, and the records page opens "Custom…" in it. */
   ask?: "custom";
-  /** D27: the floating confirmation card in place of the page: of a simulated failure, or of a rate limit with "Custom…" open. */
-  card?: "simulated" | "custom";
+  /** D27: the floating confirmation card in place of the page: of a simulated failure, or of a rate limit with "Choose another" or "Custom…" open. */
+  card?: "simulated" | "custom" | "choices";
   /** D27: Claude Code's model "lark-mid" is rate limited for 2h13m42s, and the pool of that model is in the table. */
   modelPool?: boolean;
   locale: "zh-CN" | "en";
@@ -146,7 +146,10 @@ if (scene.ask || scene.card) {
   const failedAt = now - 40_000;
   const origin = { threadId: "demo-ask-origin", title: "校对野外图册的图例", harnessId: "claude-code", failedTurnId: "turn-ask" };
   const chain = snapshot.chains[0]!;
-  const run = { chain, origin, usedSteps: [], deadSteps: [], cycle: 0, askReminderAt: now + 9 * 60_000 };
+  // W27: the conversation that failed, as the run has it, so that the question offers to carry on in it too.
+  const batons = [{ threadId: origin.threadId, watchedTurnId: origin.failedTurnId, attemptN: null, harnessId: "claude-code", pool: "claude-code",
+    startedAt: now - 9 * 60_000, endedAt: failedAt, ...(scene.card === "simulated" ? {} : { modelId: "lark-mid" }) }];
+  const run = { chain, origin, batons, usedSteps: [], deadSteps: [], cycle: 0, askReminderAt: now + 9 * 60_000 };
   snapshot.runs.push({
     id: "demo-ask", state: "asking", stateSince: failedAt, hold: false, sendRevoked: false,
     originThreadId: origin.threadId, originTitle: origin.title, cwd: "~/example/field-atlas", chainName: "", chainId: "default",

@@ -35,6 +35,8 @@ const reasonsZh: Record<RunNoteCode, string> = {
   groupRebindFailed: "没能把群座位换给接手的会话，请到群里手动更换成员",
   groupSeatChanged: "群里已经换掉了这个成员，接力停下了",
   declined: "你选择了不接力",
+  resumed: "额度恢复后，原对话已接着做完",
+  resumeFailed: "额度应该已恢复，但没能在原对话里继续，请自己去发一句",
 };
 
 /** Only fixed copy and the relevant public link may leave the backend (§6.10). */
@@ -56,9 +58,16 @@ export function parentMessage(run: RelayRun, language: PackageLanguage): string 
         : `[Relay Baton] Child conversation ${link} ${failed}. The next step in the relay chain will continue in a new child conversation under you. Please do not delegate again. You will be notified when the relay ends.`;
     case "asking":
       return zh
-        ? `[接力棒] 子对话 ${link} ${failed}。接力棒正在等待用户确认下一步，确认后新会话会挂在你下面，不用重新派。结束时会再通知你。`
-        : `[Relay Baton] Child conversation ${link} ${failed}. Relay Baton is waiting for your confirmation before starting the next child conversation under you. Please do not delegate again. You will be notified when the relay ends.`;
+        // W27: the user may also have this conversation carry on in itself, so no new one is promised.
+        ? `[接力棒] 子对话 ${link} ${failed}。接力棒正在等用户决定：可能开一个新会话挂在你下面，也可能等额度恢复后由它自己接着做。都不用重新派。结束时会再通知你。`
+        : `[Relay Baton] Child conversation ${link} ${failed}. Relay Baton is waiting for the user to decide: a new conversation may take over under you, or this one may carry on by itself once its quota is back. Either way, please do not delegate again. You will be notified when the relay ends.`;
     case "done":
+      // W27: a run with only its origin was done by the origin itself, carried on in place.
+      if (run.batons.length === 1) {
+        return zh
+          ? `[接力棒] 子对话 ${link} 已在原对话里接着做完。请读它的结果再继续。`
+          : `[Relay Baton] Child conversation ${link} carried on in place and has finished. Read its result before continuing.`;
+      }
       return zh
         ? `[接力棒] 接手的子对话 ${link} 已结束。请读它的结果再继续。`
         : `[Relay Baton] The child conversation that took over, ${link}, has finished. Read its result before continuing.`;

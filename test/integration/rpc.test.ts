@@ -70,17 +70,19 @@ function runtimeFixture() {
     },
     async updateRun(id) {
       const run = state.runs.find((candidate) => candidate.id === id);
-      return run ? { ok: summarizeRun(run) } : rpcError("NOT_FOUND");
+      return run ? { ok: summarizeRun(run) } : rpcError("NOT_FOUND", "en");
     },
     answerRun: vi.fn(async (id: string) => {
       const run = state.runs.find((candidate) => candidate.id === id);
-      return run ? { ok: summarizeRun(run, state.pools, clock.now()) } : rpcError("NOT_FOUND");
+      return run ? { ok: summarizeRun(run, state.pools, clock.now()) } : rpcError("NOT_FOUND", "en");
     }),
     poolsChanged: vi.fn(),
     refreshHarnesses: vi.fn(),
     dryRunStart: vi.fn(() => ({ ok: { jobId: "synthetic-job" } })),
     dryRunGet: vi.fn(() => ({ ok: { status: "expired" as const } })),
     simulateFailure: vi.fn(async () => ({ ok: { runId: "synthetic-run" } })),
+    language: () => "en",
+    reportLanguage: vi.fn(async () => {}),
   };
   registerRpc({ handle(method, handler) { handlers.set(method, handler); } }, runtime);
   return {
@@ -121,11 +123,15 @@ describe("W6 RPC", () => {
     expect(await invoke("threadLinks.get")).toMatchObject({ error: { code: "LOADING" } });
     expect(await invoke("dryRun.start", { threadId: "origin" })).toMatchObject({ error: { code: "LOADING" } });
     expect(await invoke("dev.simulateFailure", { threadId: "origin" })).toMatchObject({ error: { code: "LOADING" } });
+    // W28: a report that comes while the backend is starting is refused, and the interface reports again later.
+    expect(await invoke("ui.language", { language: "zh" })).toMatchObject({ error: { code: "LOADING" } });
+    expect(runtime.reportLanguage).not.toHaveBeenCalled();
 
     for (const health of ["faulted", "stateUnreadable"] as const) {
       setHealth(health);
       expect(await invoke("threadLinks.get")).toHaveProperty("ok");
       expect(await invoke("dryRun.get", { jobId: "synthetic-job" })).toEqual({ ok: { status: "expired" } });
+      expect(await invoke("ui.language", { language: "zh" })).toEqual({ ok: {} });
       expect(await invoke("harnesses.refresh")).toMatchObject({ error: { code: "FROZEN" } });
       expect(await invoke("dev.simulateFailure", { threadId: "origin" })).toMatchObject({ error: { code: "FROZEN" } });
       expect(await invoke("settings.update", { patch: { glass: false }, expectSettingsRevision: 1 }))

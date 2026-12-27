@@ -21,6 +21,8 @@ export const RPC_METHODS = {
   dryRunGet: "dryRun.get",
   threadLinksGet: "threadLinks.get",
   devSimulateFailure: "dev.simulateFailure",
+  /** W28: an interface entry says which language it is in. */
+  uiLanguage: "ui.language",
 } as const;
 
 export type RpcMethod = (typeof RPC_METHODS)[keyof typeof RPC_METHODS];
@@ -113,7 +115,12 @@ export type RunAnswerChoice =
    * step of this run alone, at the end of the run's own copy of the chain, and is used once.
    */
   | { kind: "custom"; harnessId: string; modelId?: string; thinkingOptionId?: string }
-  | { kind: "decline" };
+  | { kind: "decline" }
+  /**
+   * W27 (§13). Wait for the quota of the conversation that started the run and ask it to carry on, instead of opening another. Only when
+   * `asking.resume` is there.
+   */
+  | { kind: "resume" };
 
 export type CustomChoice = Extract<RunAnswerChoice, { kind: "custom" }>;
 
@@ -138,6 +145,8 @@ export interface RunAsking {
   plannedStepId?: string;
   options: AskStepOption[];
   askReminderAt?: number;
+  /** W27 (§13). Present when the conversation can be asked to carry on. `retryAt` only when that is later than now. */
+  resume?: { retryAt?: number };
 }
 
 export interface RunSummary {
@@ -161,6 +170,8 @@ export interface RunSummary {
   deadlineAt?: number;
   /** D17 (§13). Present while `state === "asking"`: the planned step and selectable options with live pool availability. */
   asking?: RunAsking;
+  /** W27 (§13). Present while the run waits to carry on in its own conversation, or does. */
+  inPlace?: true;
   batons: {
     threadId: string;
     harnessId: string;
@@ -235,6 +246,7 @@ export interface RpcParams {
   [RPC_METHODS.dryRunGet]: { jobId: string };
   [RPC_METHODS.threadLinksGet]: undefined;
   [RPC_METHODS.devSimulateFailure]: { threadId: string };
+  [RPC_METHODS.uiLanguage]: { language: "zh" | "en" };
 }
 
 type SettingsWriteResult = { settings: Settings; settingsRevision: number };
@@ -259,6 +271,7 @@ export interface RpcSuccess {
   [RPC_METHODS.dryRunGet]: { status: "running" | "done" | "failed" | "expired"; text?: string; bytes?: number; missing?: string[] };
   [RPC_METHODS.threadLinksGet]: RelayThreadLinksV1;
   [RPC_METHODS.devSimulateFailure]: { runId: string };
+  [RPC_METHODS.uiLanguage]: Record<string, never>;
 }
 
 export type RpcReturns = { [Method in RpcMethod]: RpcResult<RpcSuccess[Method]> };

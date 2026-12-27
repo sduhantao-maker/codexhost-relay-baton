@@ -4,6 +4,12 @@ Mostly in English, with a Chinese version of 0.3.0. 以英文为主，0.3.0 附�
 
 Versions before 0.3.0 were used on the author's own computer and were not published. 0.3.0 is the first public release. Dates are in 2026.
 
+## 0.4.0 (2026-12-27)
+
+- **Continue in the original conversation once its quota is back.** The question of **Ask before relaying** has a fourth answer, **Continue here once quota is back**. Relay Baton opens no new session. It waits until the quota of the conversation's agent is back, checks that nobody has continued the conversation, and sends it one message asking it to carry on where it stopped, in Chinese or English after what you write in that conversation. If it runs out again, it waits again without asking. The Records tab shows the wait and the continuation, and a system notification says when the message was sent and when the work was finished. It is offered only for the conversation that ran out itself: not for a session that had taken over and ran out too, and not for a turn that a group chat delivered.
+- **A rate-limited Claude model keeps its reset time.** When another conversation ran into the limit of the same model, the question and the Records tab could drop the time it comes back. They now keep naming the model and the time.
+- **What Relay Baton writes follows the language of the interface.** System notifications, context packs, the titles of new sessions, messages to conversations and group chats, and error messages are now in Chinese or English, as CodexHost is. Before, they went by the environment of the background process, which CodexHost started from the desktop leaves at `C.UTF-8`, so they were always in English. The message that asks a conversation to carry on still follows what you write there.
+
 ## 0.3.2 (2026-12-22)
 
 - **Relayed conversations stay linked across updates and restarts.** Relay Baton tells the page which conversation continues which, and Sidebar Thread Tree uses this to show a relay as one chain. Each update or restart of Relay Baton used to clear these links for a minute or two, so the original conversation and the one that took over showed as two rows. Now the links are saved in the plugin's data folder (`links.json`) and restored at start-up, a new relay is linked as soon as it starts, and when the plugin restarts while a page is open, the page gets the last links again at once. The update from 0.3.1 or earlier can still split a chain once, because older versions saved no links.

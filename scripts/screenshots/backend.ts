@@ -203,6 +203,7 @@ export function createFakeBackend(
   }
 
   const methods: { [M in RpcMethod]: (params: RpcParams[M]) => RpcReturns[M] } = {
+    "ui.language": () => ({ ok: {} }),
     "state.get": () => ok(state),
     "health.get": () => ok({
       health: state.health, heartbeatAt: state.heartbeatAt, lastScanAt: state.watching.lastScanAt,
@@ -276,6 +277,17 @@ export function createFakeBackend(
         delete run.asking;
         run.noteCode = "declined";
         run.note = "You chose not to relay.";
+        return;
+      }
+      if (choice.kind === "resume") {
+        // W27: the conversation waits for its own quota and carries on; no new one is opened.
+        const offer = run.asking?.resume;
+        if (!offer) return conflict();
+        run.state = "waitingReset";
+        run.inPlace = true;
+        run.retryAt = offer.retryAt ?? now();
+        run.stateSince = now();
+        delete run.asking;
         return;
       }
       if (choice.kind === "custom") {

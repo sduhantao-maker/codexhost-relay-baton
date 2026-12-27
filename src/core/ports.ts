@@ -250,6 +250,17 @@ export interface HandoffChain {
   threads: { threadId: string; receivedAtMs?: number }[];
 }
 
+/**
+ * W27 (§10, `/v1/thread/send`). What came of a message that asks a conversation to carry on: the host took it and started `turnId`; the
+ * conversation is busy and nothing was sent; it did not go through (refused, timed out, cut off, or a reply that cannot be read); or it
+ * was never dispatched.
+ */
+export type SendTurnResult =
+  | { outcome: "accepted"; turnId: string }
+  | { outcome: "busy" }
+  | { outcome: "failed"; errorCode: string }
+  | { outcome: "notSent" };
+
 /** §9.1–9.6, §10 and §13. Local public HTTP routes with verified credentials. */
 export interface HostApi {
   /** Identity and availability of the currently verified connection. */
@@ -258,6 +269,12 @@ export interface HostApi {
   readThreadResult(threadId: string): Promise<ThreadResultView>;
   readThreadMessages(threadId: string, range?: { from?: number; to?: number }): Promise<ThreadMessagesView>;
   sendMailbox(threadId: string, message: string): Promise<void>;
+  /**
+   * W27 (§10). `/v1/thread/send` with nothing but the conversation and the message: it starts a turn in an idle conversation. Call
+   * permitSend once with the actual generation directly before dispatch, without awaiting. The host has to bring the agent up before it
+   * answers, so the answer is given as long as a start's.
+   */
+  sendTurn(threadId: string, message: string, permitSend: (hostGeneration: string) => boolean): Promise<SendTurnResult>;
   /**
    * §6.11 (W10). `/v1/thread/watch`: when `threadId` ends or asks a question, the host notifies the conversation
    * `notifyThreadId`, for up to `timeoutMs`. Host 0.35.0 and later let an external client name any local conversation
@@ -380,7 +397,7 @@ export type RelayNotification =
   | ({ kind: "asking"; harnessName: string; nextHarnessName?: string; cause?: FailureCause } & GroupRun)
   | ({
     kind: "startAccepted" | "startRejected" | "waitingReset" | "needsUser" | "done" | "waitingForInput" | "incident"
-      | "groupMember" | "groupRebindFailed" | "groupSeatChanged" | "handedBack";
+      | "groupMember" | "groupRebindFailed" | "groupSeatChanged" | "handedBack" | "resumed" | "resumedDone";
     harnessName: string;
   } & GroupRun)
   | { kind: "faulted" };

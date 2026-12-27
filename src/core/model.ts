@@ -99,6 +99,7 @@ export interface Baton {
   threadId: string;
   attemptN: number | null;
   harnessId: string;
+  /** A successor: the model in effect. The origin: the model that its failure named, when it named one (W27, §12.2). */
   modelId?: string;
   pool: string;
   /** The origin's failed turn (reanchored if the host renumbers it, §6.4, §9.4), or the first turn of a confirmed successor (reanchored if the host renumbers turn 1, §9.4). */

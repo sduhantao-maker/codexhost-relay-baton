@@ -250,7 +250,8 @@ namespace Design {
     | { kind: "plan" }
     | { kind: "step"; stepId: string }
     | { kind: "custom"; harnessId: string; modelId?: string; thinkingOptionId?: string }
-    | { kind: "decline" };
+    | { kind: "decline" }
+    | { kind: "resume" };
 
   export interface AskStepOption {
     stepId: string;
@@ -269,6 +270,7 @@ namespace Design {
     plannedStepId?: string;
     options: AskStepOption[];
     askReminderAt?: number;
+    resume?: { retryAt?: number };
   }
 
   export interface RunSummary {
@@ -277,6 +279,7 @@ namespace Design {
     group?: { roomTitle: string; displayName: string; seatedAt?: number; seatedThreadId?: string };
     graceUntil?: number; retryAt?: number; deadlineAt?: number;
     asking?: RunAsking;
+    inPlace?: true;
     batons: { threadId: string; harnessId: string; modelId?: string; startedAt: number;
               endedAt?: number; outcome?: Baton["outcome"]; failureRule?: string; pool?: string }[];
     attempts: { n: number; harnessId: string; modelId?: string; outcome: Attempt["outcome"];
@@ -332,6 +335,7 @@ namespace Design {
     "dryRun.get": { jobId: string };
     "threadLinks.get": undefined;
     "dev.simulateFailure": { threadId: string };
+    "ui.language": { language: "zh" | "en" };
   }
 
   export interface RpcSuccess {
@@ -352,6 +356,7 @@ namespace Design {
     "dryRun.get": { status: "running" | "done" | "failed" | "expired"; text?: string; bytes?: number; missing?: string[] };
     "threadLinks.get": RelayThreadLinksV1;
     "dev.simulateFailure": { runId: string };
+    "ui.language": Record<string, never>;
   }
 
   export type RpcReturns = { [Name in keyof RpcSuccess]: RpcResult<RpcSuccess[Name]> };
@@ -420,6 +425,7 @@ test("event and method names match the design", () => {
     dryRunGet: "dryRun.get",
     threadLinksGet: "threadLinks.get",
     devSimulateFailure: "dev.simulateFailure",
+    uiLanguage: "ui.language",
   });
 });
 
@@ -478,6 +484,8 @@ test("resource ceilings match §4 and timing matches the design", () => {
     CHILD_WATCH_TIMEOUT_MS: 86_400_000,
     GROUP_REBIND_RETRY_MS: 30_000,
     MAX_GROUP_REBIND_TRIES: 3,
+    RESUME_RETRY_MS: 60_000,
+    MAX_RESUME_FAILURES: 10,
     CONFIRMATION_TIMEOUT_MS: 600_000,
     THREAD_READ_LOST_AFTER_MS: 600_000,
     FAST_FAILURE_WINDOW_MS: 120_000,
@@ -547,6 +555,7 @@ test("resource ceilings match §4 and timing matches the design", () => {
     MAX_HANDOFF_BACKFILLS_PER_PASS: 16,
     LINKS_REVISION_RETRY_MS: 30_000,
     MAX_LINKS_BYTES: 1_048_576,
+    MAX_UI_LANGUAGE_BYTES: 1_024,
     LINKS_INITIAL_RETRY_BACKOFF_MS: [1_000, 2_000, 4_000, 8_000, 16_000, 32_000],
     WEB_LINKS_POLL_INTERVAL_MS: 60_000,
     DESKTOP_LINKS_POLL_INTERVAL_MS: 15_000,

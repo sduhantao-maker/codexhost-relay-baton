@@ -1,6 +1,6 @@
 import { MAX_RELAY_CYCLES } from "./limits.js";
 import type { Chain, RelayRun, Settings, Step } from "./model.js";
-import { getPool, isPoolAvailable, markPool, modelPoolName, poolName } from "./pools.js";
+import { getPool, isPoolAvailable, markPool, modelPoolName, originHold, poolName } from "./pools.js";
 import type { PoolTable } from "./pools.js";
 import type { AskStepOption, CustomChoice, HarnessInfo, NextStepPreview, RunAsking, WatchedThread } from "./rpc.js";
 
@@ -72,6 +72,45 @@ export function prunePins(
  * (`chains.save` refuses it), so the name tells the two apart, and the step needs no field of its own: the file stays as it was.
  */
 export const CUSTOM_STEP_PREFIX = "custom-";
+
+/**
+ * W27 (D30). The `chosenStepId` of a `waitingReset` run whose conversation carries on in itself once its quota is back. No step of a
+ * chain has this name, and no other field says it, so the file stays as it was.
+ */
+export const IN_PLACE_STEP_ID = "in-place";
+
+/** W27. Waiting for the quota of the conversation that started the run, to send it the message. */
+export function isWaitingInPlace(run: Pick<RelayRun, "state" | "chosenStepId">): boolean {
+  return run.state === "waitingReset" && run.chosenStepId === IN_PLACE_STEP_ID;
+}
+
+/** W27. That conversation carries on: a run that relays has a successor by the time it is running, so it has two batons. */
+export function isRunningInPlace(run: Partial<Pick<RelayRun, "batons">> & Pick<RelayRun, "state">): boolean {
+  return run.state === "running" && run.batons?.length === 1;
+}
+
+/**
+ * W27 (§6.4). The turn that the origin's latest turn has to be while the run watches its origin: the turn it failed on. Waiting in place,
+ * it is the turn that failed last, which `batons[0]` watches; `origin.failedTurnId` stays the first.
+ */
+export function originTurnId(run: Pick<RelayRun, "state" | "chosenStepId" | "batons" | "origin">): string {
+  return (isWaitingInPlace(run) ? run.batons[0]?.watchedTurnId : undefined) ?? run.origin.failedTurnId;
+}
+
+/**
+ * W27 (§6.2). Whether the conversation that started the run can be asked to carry on in itself, and until when it would have to wait.
+ * Not once a successor has taken the task, not for a turn that a group delivered (the group would have to wake the member), and not
+ * when its pool has a mark that does not recover by itself.
+ */
+export function resumeOffer(
+  run: Partial<Pick<RelayRun, "batons" | "group">>, pools: Pools, now: number,
+): { retryAt?: number } | undefined {
+  const origin = run.batons?.length === 1 ? run.batons[0] : undefined;
+  if (!origin || run.group?.redeliverFrom !== undefined) return undefined;
+  const hold = originHold(origin, pools, now);
+  if (hold?.noAutoRecovery) return undefined;
+  return hold?.retryAt === undefined ? {} : { retryAt: hold.retryAt };
+}
 
 /** D27. A step that a custom choice added to this run's chain. It is used once, and only by hand: no automatic choosing takes it. */
 export function isCustomStep(step: Pick<Step, "id">): boolean {
@@ -224,7 +263,7 @@ export function plannedStep(
 
 /** D17 (§13). Build the live asking options for a run currently waiting on the user's confirmation. */
 export function describeAsking(
-  run: Pick<RelayRun, "chain" | "origin" | "usedSteps" | "deadSteps" | "cycle" | "askReminderAt">,
+  run: Pick<RelayRun, "chain" | "origin" | "usedSteps" | "deadSteps" | "cycle" | "askReminderAt"> & Partial<Pick<RelayRun, "batons" | "group">>,
   pools: Pools,
   now: number,
   defaults?: DefaultModels,
@@ -251,10 +290,12 @@ export function describeAsking(
       )),
     });
   }
+  const resume = resumeOffer(run, pools, now);
   return {
     ...(planned === undefined ? {} : { plannedStepId: planned.id }),
     options,
     ...(run.askReminderAt === undefined ? {} : { askReminderAt: run.askReminderAt }),
+    ...(resume === undefined ? {} : { resume }),
   };
 }
 

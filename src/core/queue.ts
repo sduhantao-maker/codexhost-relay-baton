@@ -1,6 +1,7 @@
+import { isRunningInPlace } from "./chain.js";
 import type { RelayRun } from "./model.js";
 
-type QueueRun = Pick<RelayRun, "id" | "state" | "hold" | "cwdId">;
+type QueueRun = Pick<RelayRun, "id" | "state" | "hold" | "cwdId"> & Partial<Pick<RelayRun, "batons">>;
 
 export interface QueueStatus {
   reconciled: boolean;
@@ -11,8 +12,9 @@ export function sameFolder(left: RelayRun["cwdId"], right: RelayRun["cwdId"]): b
   return left.dev === right.dev && left.ino === right.ino;
 }
 
-export function occupiesFolder(run: Pick<RelayRun, "state" | "hold">): boolean {
-  return run.state === "starting" || run.state === "confirming" || run.state === "running"
+export function occupiesFolder(run: Pick<RelayRun, "state" | "hold"> & Partial<Pick<RelayRun, "batons">>): boolean {
+  // W27: a conversation that carries on in itself was working in that folder already; the relay opened nothing there.
+  return run.state === "starting" || run.state === "confirming" || (run.state === "running" && !isRunningInPlace(run))
     || (run.hold && (run.state === "done" || run.state === "stopped" || run.state === "needsUser"));
 }
 

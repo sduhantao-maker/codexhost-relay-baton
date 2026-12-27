@@ -1018,20 +1018,24 @@ describe("batonTurnReanchored: reanchor turn 1 when the host renumbers it (W15, 
     expect(failed.run.batons.at(-1)).toMatchObject({ watchedTurnId: newTurnId, outcome: "quota" });
   });
 
-  it("still reanchors when sendRevoked is true, and never reanchors the origin baton", () => {
+  it("still reanchors when sendRevoked is true", () => {
     const revoked = fixture("running", { sendRevoked: true });
     const outcome = step(revoked, reanchorEvent, context());
     expect(outcome.run.state).toBe("running");
     expect(outcome.run.batons.at(-1)?.watchedTurnId).toBe(newTurnId);
+  });
 
-    const originOnly = fixture("running", { batons: [fixture("grace").batons[0]!] });
-    const originReanchor = step(originOnly, {
+  // W27: a running run with only the origin baton is a conversation that carries on in itself, and the host may renumber its turn.
+  it("reanchors the origin's baton when it is the one the run watches, and nothing else of the origin", () => {
+    const inPlace = fixture("running", { batons: [fixture("grace").batons[0]!] });
+    const outcome = step(inPlace, {
       type: "batonTurnReanchored",
-      threadId: originOnly.origin.threadId,
-      oldTurnId: originOnly.origin.failedTurnId,
+      threadId: inPlace.origin.threadId,
+      oldTurnId: inPlace.origin.failedTurnId,
       newTurnId,
     }, context());
-    expect(originReanchor.run).toBe(originOnly);
+    expect(outcome.run.batons).toEqual([{ ...inPlace.batons[0]!, watchedTurnId: newTurnId }]);
+    expect(outcome.run.origin).toBe(inPlace.origin);
   });
 });
 

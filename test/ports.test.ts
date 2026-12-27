@@ -10,6 +10,7 @@ import type {
   HostIdentity,
   ListedThread,
   RunningEvidence,
+  SendTurnResult,
   StateStore,
   ThreadMessagesView,
   ThreadResultView,
@@ -62,4 +63,10 @@ test("ordinary and baton observations share failure evidence and differ in runni
     .toEqualTypeOf<(observation: FailureObservation) => void | Promise<void>>();
   expectTypeOf<FailureObservationSink["isHandled"]>()
     .toEqualTypeOf<(threadId: string, turnId: string) => boolean>();
+});
+
+test("W27: a message that starts a turn has its own send gate and a result of its own", () => {
+  expectTypeOf<Parameters<HostApi["sendTurn"]>>().toEqualTypeOf<[string, string, (hostGeneration: string) => boolean]>();
+  expectTypeOf<Awaited<ReturnType<HostApi["sendTurn"]>>>().toEqualTypeOf<SendTurnResult>();
+  expectTypeOf<SendTurnResult["outcome"]>().toEqualTypeOf<"accepted" | "busy" | "failed" | "notSent">();
 });

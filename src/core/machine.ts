@@ -1,5 +1,8 @@
 import { isQuotaFailure, ruleKind, SIMULATED_RULE } from "./classify.js";
-import { customStepOf, isStepSelectable, nextRetryAt, plannedStep, selectStep } from "./chain.js";
+import {
+  customStepOf, IN_PLACE_STEP_ID, isRunningInPlace, isStepSelectable, isWaitingInPlace, nextRetryAt, originTurnId, plannedStep,
+  resumeOffer, selectStep,
+} from "./chain.js";
 import type { DefaultModels } from "./chain.js";
 import { isConversationExcluded } from "./exclusion.js";
 import { validId } from "./host-id.js";
@@ -11,9 +14,10 @@ import {
   MAX_RELAY_CYCLES,
   POOL_CLEAR_AFTER_MS,
   RECOVERY_GRACE_MS,
+  RESUME_RETRY_MS,
 } from "./limits.js";
 import type { Attempt, Baton, Classification, PoolState, RelayRun, RunState, Settings } from "./model.js";
-import { failurePool, getPool, markPool, modelLimitOf, ownPoolNames, ownPoolVersion, poolName } from "./pools.js";
+import { failurePool, getPool, markPool, modelLimitOf, originHold, ownPoolNames, ownPoolVersion, poolName } from "./pools.js";
 import type { FailureCause, RelayNotification } from "./ports.js";
 import type { RunAnswerChoice } from "./rpc.js";
 
@@ -51,6 +55,9 @@ export const RUN_NOTE_MESSAGES = {
   // D17 (§6.2). The user chose not to relay when asked.
   declined: "You chose not to relay.",
   completed: "Relay completed.",
+  // W27 (D30). Only a run whose conversation carries on in itself ends with these two.
+  resumed: "The original conversation carried on and finished after its quota came back.",
+  resumeFailed: "The quota should be back, but the message to continue could not be sent. Please continue the conversation yourself.",
 } as const;
 
 export type RunNoteCode = keyof typeof RUN_NOTE_MESSAGES;
@@ -120,7 +127,13 @@ type TaggedEvent =
    */
   | { type: "groupSeatChanged" }
   /** Emit after a successful read of the fixed watched turn still running. */
-  | { type: "batonStable" };
+  | { type: "batonStable" }
+  /** W27 (§10). The host took the message to the conversation that started the run: it has a new turn, `turnId`. */
+  | { type: "resumeAccepted"; turnId: string; sentAt: number }
+  /** W27. The message did not go through: look again, and try again, in a while. */
+  | { type: "resumeRetry" }
+  /** W27. It has not gone through `MAX_RESUME_FAILURES` times in a row. */
+  | { type: "resumeGaveUp" };
 
 type ObservationEvent =
   | { type: "runs.cancel" | "runs.release" | "originContinued" | "originUnreadable" }
@@ -137,6 +150,8 @@ export type MachineEvent = (TaggedEvent & { tag: EffectTag }) | (ObservationEven
 type Timer = "grace" | "askReminder" | "deadline" | "retry" | "confirmation" | "stable";
 type Action =
   | { type: "watchOrigin" | "reviewOrigin" | "watchBaton" | "publishLink" }
+  /** W27 (§10). Send the message that asks the conversation that started the run to carry on. */
+  | { type: "sendResume" }
   | { type: "watchConfirmation"; effectiveModelId?: string }
   | { type: "preparePacking"; reuseCaptured: boolean }
   /** §6.12. The new session's first turn was seen: move the group seat to it. The run stays in `confirming` meanwhile. */
@@ -205,7 +220,10 @@ function deadlineTimer(run: RelayRun): Action[] {
   return run.deadlineAt === undefined ? [] : [timer("deadline", run.deadlineAt)];
 }
 
-function notify(run: RelayRun, kind: "done" | "needsUser" | "waitingReset" | "startAccepted" | "startRejected", harnessName?: string): Action {
+function notify(
+  run: RelayRun, kind: "done" | "needsUser" | "waitingReset" | "startAccepted" | "startRejected" | "resumed" | "resumedDone",
+  harnessName?: string,
+): Action {
   return {
     type: "notify",
     notification: {
@@ -388,6 +406,8 @@ function forOriginReview(run: RelayRun, review: Review, ctx: MachineContext): St
   if (review === "originContinued") return stop(run, ctx.now, "originContinued");
   if (review === "handedBack") return handedBack(run, ctx.now);
   if (review === "workspaceChanged") return needsUser(run, ctx.now, "workspaceChanged");
+  // W27: a conversation that carries on in itself is sent its message: no step, no package, no queue.
+  if (run.state === "waitingReset") return ctx.reconciled ? whenFree(run, ctx, { type: "sendResume" }) : result(run);
   if (run.state === "grace") return ctx.settings.askBeforeRelay ? enterAsking(run, ctx) : enterPacking(run, ctx.now);
   if (!ctx.reconciled) return result(run);
 
@@ -435,6 +455,15 @@ function asking(run: RelayRun, event: MachineEvent, ctx: MachineContext): StepRe
   if (event.type !== "runs.answer") return result(run);
   const { choice } = event;
   if (choice.kind === "decline") return stop(run, ctx.now, "declined");
+  if (choice.kind === "resume") {
+    // W27: the conversation carries on in itself. The limits on new conversations do not count: none is opened.
+    const offer = resumeOffer(run, ctx.pools, ctx.now);
+    if (!offer) return result(run);
+    const retryAt = offer.retryAt ?? ctx.now;
+    if (run.deadlineAt !== undefined && retryAt >= run.deadlineAt) return needsUser(run, ctx.now, "noStepBeforeDeadline");
+    return result({ ...move(run, "waitingReset", ctx.now), chosenStepId: IN_PLACE_STEP_ID, retryAt },
+      timer("retry", retryAt), ...deadlineTimer(run));
+  }
   const limit = startLimit(run);
   if (limit) return needsUser(run, ctx.now, limit);
   if (choice.kind === "plan") {
@@ -660,7 +689,7 @@ function running(run: RelayRun, event: MachineEvent, ctx: MachineContext): StepR
   }
   if (event.type === "batonTurnReanchored") {
     if (
-      baton.attemptN === null || baton.threadId !== event.threadId || baton.watchedTurnId !== event.oldTurnId
+      baton.threadId !== event.threadId || baton.watchedTurnId !== event.oldTurnId
       || !validId(event.newTurnId) || event.newTurnId === baton.watchedTurnId
     ) return result(run);
     return result({
@@ -717,6 +746,115 @@ function waiting(run: RelayRun, event: MachineEvent, ctx: MachineContext): StepR
   return waitOrStop(run, ctx);
 }
 
+/** Sets when a run that waits in place is looked at again. */
+function waitInPlace(run: RelayRun, retryAt: number, ctx: MachineContext): StepResult {
+  if (run.deadlineAt !== undefined && retryAt >= run.deadlineAt) return needsUser(run, ctx.now, "noStepBeforeDeadline");
+  if (run.retryAt === retryAt) return result(run);
+  return result({ ...run, retryAt, updatedAt: ctx.now }, timer("retry", retryAt));
+}
+
+/** Does `action` when the origin's pools are free; otherwise waits for them, or gives up on a mark that does not recover by itself. */
+function whenFree(run: RelayRun, ctx: MachineContext, action: Action): StepResult {
+  const origin = run.batons[0];
+  const hold = origin && originHold(origin, ctx.pools, ctx.now);
+  if (!hold) return result(run, action);
+  return hold.retryAt === undefined ? needsUser(run, ctx.now, "noStep") : waitInPlace(run, hold.retryAt, ctx);
+}
+
+/**
+ * W27 (§6.2). The conversation that started the run waits for its own quota, to be sent its message. No step is chosen, nothing is packed
+ * or queued, and the setting that asks before a relay has no say: the user has said what to do. It ends like any waiting run.
+ */
+function waitingInPlace(run: RelayRun, event: MachineEvent, ctx: MachineContext): StepResult {
+  switch (event.type) {
+    case "retryReached":
+    case "poolsChanged":
+      if (!ctx.reconciled || (event.type === "retryReached" && (run.retryAt === undefined || ctx.now < run.retryAt))) return result(run);
+      return whenFree(run, ctx, { type: "reviewOrigin" });
+    case "originReviewed":
+      return forOriginReview(run, event.result, ctx);
+    case "resumeAccepted": {
+      const origin = run.batons[0];
+      if (!origin || !validId(event.turnId)) return result(run);
+      // The new turn is watched and the old failure is gone. The baton stays the only one: nothing is handed on.
+      const { threadId, harnessId, pool, modelId } = origin;
+      const baton: Baton = {
+        threadId, attemptN: null, harnessId, pool, watchedTurnId: event.turnId, startedAt: event.sentAt,
+        ...(modelId === undefined ? {} : { modelId }),
+      };
+      const next = { ...move(run, "running", ctx.now), batons: [baton] };
+      return result(next, { type: "watchBaton" }, stableTimer(baton), notify(next, "resumed"));
+    }
+    case "resumeRetry":
+      return waitInPlace(run, ctx.now + RESUME_RETRY_MS, ctx);
+    case "resumeGaveUp":
+      return needsUser(run, ctx.now, "resumeFailed");
+    default:
+      return result(run);
+  }
+}
+
+/** §12.2, W27. The pools of the origin that no failure since it carried on has marked: its agent's, and that of the model it names. */
+function clearOriginPools(baton: Baton, ctx: MachineContext): Action[] {
+  return ownPoolNames(baton.pool, baton.modelId).flatMap((name): Action[] => {
+    const held = getPool(ctx.pools, name);
+    return held && !held.noAutoRecovery && held.exhaustedAt < baton.startedAt ? [{ type: "clearPool", pool: name, versionSeen: held.version }] : [];
+  });
+}
+
+/**
+ * W27 (§6.2). The conversation that started the run carries on in itself. It is read as any baton, but nothing is handed on from it: when
+ * its quota runs out again it goes back to waiting, and the run never asks or relays.
+ */
+function runningInPlace(run: RelayRun, event: MachineEvent, ctx: MachineContext): StepResult {
+  const baton = run.batons[0]!;
+  if (event.type === "batonStable") {
+    return ctx.now <= baton.startedAt + POOL_CLEAR_AFTER_MS ? result(run) : result(run, ...clearOriginPools(baton, ctx));
+  }
+  if (event.type === "batonTurnReanchored") return running(run, event, ctx);
+  if (!("threadId" in event) || !("turnId" in event) || baton.threadId !== event.threadId || baton.watchedTurnId !== event.turnId) {
+    return result(run);
+  }
+  switch (event.type) {
+    case "batonCompleted": {
+      const done = finish(finishBaton(run, baton, "completed", ctx.now), "done", ctx.now, "resumed");
+      return result(done, ...clearOriginPools(baton, ctx), notify(done, "resumedDone"));
+    }
+    case "batonFailed": {
+      const quota = isQuotaFailure(event.classification);
+      // W27: the model that this failure names, if it names one, is the one the run now waits for; the earlier one is forgotten.
+      const { modelId: _earlier, ...unnamed } = baton;
+      const { modelId } = event.classification;
+      const failed = finishBaton(run, modelId === undefined ? unnamed : { ...unnamed, modelId },
+        quota ? "quota" : "failed", event.observedAt, event.classification.rule);
+      if (!quota) return needsUser(failed, ctx.now, "batonFailed");
+      if (run.sendRevoked) return needsUser(failed, ctx.now, "revokedAfterQuota");
+      const pool = failurePool(baton.pool, event.classification);
+      const mark: Action = { type: "markPool", pool, classification: event.classification, failedAt: event.observedAt };
+      const again = { ...failed, cycle: run.cycle + 1 };
+      if (again.cycle >= MAX_RELAY_CYCLES) return needsUser(again, ctx.now, "cycleLimit", false, mark);
+      // What the table will say once the mark is in: the time the run now waits for, or that nothing recovers by itself.
+      const { pools } = markPool({ pools: ctx.pools, poolCounter: 0 }, pool, event.classification, event.observedAt, ctx.now);
+      const hold = originHold(again.batons[0]!, pools, ctx.now);
+      if (hold?.noAutoRecovery) return needsUser(again, ctx.now, "noStep", false, mark);
+      const retryAt = hold?.retryAt ?? ctx.now;
+      if (again.deadlineAt !== undefined && retryAt >= again.deadlineAt) {
+        return needsUser(again, ctx.now, "noStepBeforeDeadline", false, mark);
+      }
+      const next = { ...move(again, "waitingReset", ctx.now), chosenStepId: IN_PLACE_STEP_ID, retryAt };
+      return result(next, mark, { type: "watchOrigin" }, timer("retry", retryAt), ...deadlineTimer(next), notify(next, "waitingReset"));
+    }
+    case "batonInterrupted":
+      return stop(finishBaton(run, baton, "interrupted", ctx.now), ctx.now, "batonInterrupted");
+    case "batonMissing":
+    case "batonUnreadable":
+      // No new conversation was opened, so there is none to check: the folder is not held.
+      return needsUser(finishBaton(run, baton, "lost", ctx.now), ctx.now, event.type);
+    default:
+      return result(run);
+  }
+}
+
 /** Reduce simultaneous events in this order. The caller still rechecks guards on each event. */
 export function eventPriority(event: MachineEvent): number {
   switch (event.type) {
@@ -758,11 +896,13 @@ export function step(run: RelayRun, event: MachineEvent, ctx: MachineContext): S
     return needsUser(run, ctx.now, "deadlineReached");
   }
   if (abortable(run.state) && event.type === "originTurnReanchored") {
+    // W27: waiting in place, the watched turn is the one that failed last (`batons[0]`), and the origin's first failed turn stays.
+    const watched = originTurnId(run);
     if (
       run.origin.threadId !== event.threadId
-      || run.origin.failedTurnId !== event.oldTurnId
+      || watched !== event.oldTurnId
       || !validId(event.newTurnId)
-      || event.newTurnId === run.origin.failedTurnId
+      || event.newTurnId === watched
     ) return result(run);
     const first = run.batons[0];
     const batons = first && first.attemptN === null && first.threadId === run.origin.threadId && first.watchedTurnId === event.oldTurnId
@@ -770,7 +910,7 @@ export function step(run: RelayRun, event: MachineEvent, ctx: MachineContext): S
       : run.batons;
     return result({
       ...run,
-      origin: { ...run.origin, failedTurnId: event.newTurnId },
+      origin: run.origin.failedTurnId === event.oldTurnId ? { ...run.origin, failedTurnId: event.newTurnId } : run.origin,
       batons,
       updatedAt: ctx.now,
     });
@@ -799,9 +939,9 @@ export function step(run: RelayRun, event: MachineEvent, ctx: MachineContext): S
     case "confirming":
       return confirming(run, event, ctx.now);
     case "running":
-      return running(run, event, ctx);
+      return isRunningInPlace(run) ? runningInPlace(run, event, ctx) : running(run, event, ctx);
     case "waitingReset":
-      return waiting(run, event, ctx);
+      return isWaitingInPlace(run) ? waitingInPlace(run, event, ctx) : waiting(run, event, ctx);
     default:
       return result(run);
   }

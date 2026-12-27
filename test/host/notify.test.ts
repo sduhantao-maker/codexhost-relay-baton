@@ -7,7 +7,7 @@ test("passes notification text as data to a fixed script with a three-second tim
   const child = new ChildProcess();
   const unref = vi.spyOn(child, "unref");
   const spawnProcess = vi.fn().mockReturnValue(child);
-  const notifier = createNotifier({ platform: "darwin", spawnProcess, env: { LANG: "zh_CN.UTF-8" } });
+  const notifier = createNotifier({ platform: "darwin", spawnProcess, language: () => "zh" });
   const harnessName = 'Example "Harness"';
 
   expect(notifier.notify({ kind: "grace", harnessName, nextHarnessName: "Second Harness", graceMs: 90_000 }))
@@ -27,19 +27,17 @@ test("passes notification text as data to a fixed script with a three-second tim
   expect(unref).toHaveBeenCalledTimes(2);
 });
 
-test.each([
-  { env: { LC_ALL: "zh_CN.UTF-8", LC_MESSAGES: "en_US.UTF-8", LANG: "en_US.UTF-8" }, zh: true },
-  { env: { LC_ALL: "C", LC_MESSAGES: "zh_CN.UTF-8", LANG: "zh_CN.UTF-8" }, zh: false },
-  { env: { LC_ALL: "", LC_MESSAGES: "zh_TW.UTF-8", LANG: "en_US.UTF-8" }, zh: true },
-  { env: { LC_MESSAGES: "fr_FR.UTF-8", LANG: "zh_CN.UTF-8" }, zh: false },
-  { env: { LC_ALL: "", LC_MESSAGES: "", LANG: "zh-Hant" }, zh: true },
-  { env: {}, zh: false },
-])("selects one language for the title and body from $env", ({ env, zh }) => {
+test("takes the language at each notice, so a change applies to the next one (W28)", () => {
   const spawnProcess = vi.fn().mockReturnValue(new ChildProcess());
-  createNotifier({ platform: "darwin", spawnProcess, env }).notify({ kind: "faulted" });
-  expect(spawnProcess.mock.calls[0]?.[1].slice(3)).toEqual(zh
-    ? ["接力棒", "接力棒已冻结，请查看记录。"]
-    : ["Relay Baton", "Relay Baton is frozen. Check the activity log."]);
+  let language: "zh" | "en" = "zh";
+  const notifier = createNotifier({ platform: "darwin", spawnProcess, language: () => language });
+  notifier.notify({ kind: "faulted" });
+  language = "en";
+  notifier.notify({ kind: "faulted" });
+  expect(spawnProcess.mock.calls.map((call) => call[1].slice(3))).toEqual([
+    ["接力棒", "接力棒已冻结，请查看记录。"],
+    ["Relay Baton", "Relay Baton is frozen. Check the activity log."],
+  ]);
 });
 
 test.each<[RelayNotification, string, string]>([
@@ -53,10 +51,12 @@ test.each<[RelayNotification, string, string]>([
   [{ kind: "incident", harnessName: "Agent" }, "一次执行失败", "turn failed"],
   [{ kind: "handedBack", harnessName: "Agent" }, "任务已交回其他会话", "handed back to another conversation"],
   [{ kind: "groupMember", harnessName: "Agent" }, "一个群聊成员（Agent）额度用尽，没有接力", "A group chat member (Agent) ran out of quota and was not relayed."],
+  [{ kind: "resumed", harnessName: "Agent" }, "Agent 额度已恢复，已在原对话继续。", "Agent quota is back. The original conversation is continuing."],
+  [{ kind: "resumedDone", harnessName: "Agent" }, "Agent 已在原对话里接着做完。", "Agent finished in the original conversation."],
 ])("renders only the selected language for %o", (notification, zh, en) => {
   const spawnProcess = vi.fn().mockReturnValue(new ChildProcess());
-  createNotifier({ platform: "darwin", spawnProcess, env: { LANG: "zh_CN.UTF-8" } }).notify(notification);
-  createNotifier({ platform: "darwin", spawnProcess, env: { LANG: "en_US.UTF-8" } }).notify(notification);
+  createNotifier({ platform: "darwin", spawnProcess, language: () => "zh" }).notify(notification);
+  createNotifier({ platform: "darwin", spawnProcess, language: () => "en" }).notify(notification);
   const chineseBody = spawnProcess.mock.calls[0]?.[1][4];
   const englishBody = spawnProcess.mock.calls[1]?.[1][4];
   expect(chineseBody).toContain(zh);
@@ -67,8 +67,8 @@ test.each<[RelayNotification, string, string]>([
 
 test("I17 keeps conversation text, titles and credentials out of notification arguments", () => {
   const spawnProcess = vi.fn().mockReturnValue(new ChildProcess());
-  const notifier = createNotifier({ platform: "darwin", spawnProcess, env: { LANG: "en_US.UTF-8" } });
-  const zhNotifier = createNotifier({ platform: "darwin", spawnProcess, env: { LANG: "zh_CN.UTF-8" } });
+  const notifier = createNotifier({ platform: "darwin", spawnProcess, language: () => "en" });
+  const zhNotifier = createNotifier({ platform: "darwin", spawnProcess, language: () => "zh" });
   const privateFields = {
     title: "synthetic private title",
     text: "synthetic private message body",
@@ -105,7 +105,7 @@ test("I17 keeps conversation text, titles and credentials out of notification ar
 test("ignores spawn errors and does not retry delivery", () => {
   const child = new ChildProcess();
   const spawnProcess = vi.fn().mockReturnValue(child).mockImplementationOnce(() => { throw new Error(); });
-  const notifier = createNotifier({ platform: "darwin", spawnProcess });
+  const notifier = createNotifier({ platform: "darwin", spawnProcess, language: () => "en" });
 
   expect(() => notifier.notify({ kind: "faulted" })).not.toThrow();
   expect(spawnProcess).toHaveBeenCalledOnce();
@@ -116,7 +116,7 @@ test("ignores spawn errors and does not retry delivery", () => {
 
 test("does not start a notifier on other platforms", () => {
   const spawnProcess = vi.fn();
-  createNotifier({ platform: "win32", spawnProcess }).notify({ kind: "faulted" });
+  createNotifier({ platform: "win32", spawnProcess, language: () => "en" }).notify({ kind: "faulted" });
 
   expect(spawnProcess).not.toHaveBeenCalled();
 });
@@ -159,15 +159,15 @@ test.each<[RelayNotification, string, string]>([
   ],
 ])("says group chat member for a run that replaces a group member: %o", (notification, zh, en) => {
   const spawnProcess = vi.fn().mockReturnValue(new ChildProcess());
-  createNotifier({ platform: "darwin", spawnProcess, env: { LANG: "zh_CN.UTF-8" } }).notify(notification);
-  createNotifier({ platform: "darwin", spawnProcess, env: { LANG: "en_US.UTF-8" } }).notify(notification);
+  createNotifier({ platform: "darwin", spawnProcess, language: () => "zh" }).notify(notification);
+  createNotifier({ platform: "darwin", spawnProcess, language: () => "en" }).notify(notification);
   expect(spawnProcess.mock.calls[0]?.[1][4]).toBe(zh);
   expect(spawnProcess.mock.calls[1]?.[1][4]).toBe(en);
 });
 
 test("an ordinary run's notifications are not reworded, and group names never reach a notification", () => {
   const spawnProcess = vi.fn().mockReturnValue(new ChildProcess());
-  const notifier = createNotifier({ platform: "darwin", spawnProcess, env: { LANG: "en_US.UTF-8" } });
+  const notifier = createNotifier({ platform: "darwin", spawnProcess, language: () => "en" });
   notifier.notify({ kind: "needsUser", harnessName: "Agent" });
   for (const kind of ["groupRebindFailed", "groupSeatChanged"] as const) {
     notifier.notify({ kind, harnessName: "Agent", room: "Private room name", member: "Private member name" } as RelayNotification);
@@ -193,8 +193,8 @@ test.each<[RelayNotification, string, string]>([
   ],
 ])("says in one sentence that the task went back to another conversation: %o", (notification, zh, en) => {
   const spawnProcess = vi.fn().mockReturnValue(new ChildProcess());
-  createNotifier({ platform: "darwin", spawnProcess, env: { LANG: "zh_CN.UTF-8" } }).notify(notification);
-  createNotifier({ platform: "darwin", spawnProcess, env: { LANG: "en_US.UTF-8" } }).notify(notification);
+  createNotifier({ platform: "darwin", spawnProcess, language: () => "zh" }).notify(notification);
+  createNotifier({ platform: "darwin", spawnProcess, language: () => "en" }).notify(notification);
   expect(spawnProcess.mock.calls[0]?.[1][4]).toBe(zh);
   expect(spawnProcess.mock.calls[1]?.[1][4]).toBe(en);
 });
@@ -223,8 +223,8 @@ test.each<[RelayNotification, string, string]>([
 ])("formats asking notifications without titles or conversation text: %o", (notification, zh, en) => {
   const spawnProcess = vi.fn().mockReturnValue(new ChildProcess());
   const withPrivate = { ...notification, title: "Private Title", text: "Private Body" } as unknown as RelayNotification;
-  createNotifier({ platform: "darwin", spawnProcess, env: { LANG: "zh_CN.UTF-8" } }).notify(withPrivate);
-  createNotifier({ platform: "darwin", spawnProcess, env: { LANG: "en_US.UTF-8" } }).notify(withPrivate);
+  createNotifier({ platform: "darwin", spawnProcess, language: () => "zh" }).notify(withPrivate);
+  createNotifier({ platform: "darwin", spawnProcess, language: () => "en" }).notify(withPrivate);
   expect(spawnProcess.mock.calls[0]?.[1][4]).toBe(zh);
   expect(spawnProcess.mock.calls[1]?.[1][4]).toBe(en);
   for (const call of spawnProcess.mock.calls) {
@@ -269,8 +269,8 @@ test.each<[RelayNotification, string, string]>([
 ])("says the real reason in an asking notification, without titles or conversation text: %o", (notification, zh, en) => {
   const spawnProcess = vi.fn().mockReturnValue(new ChildProcess());
   const withPrivate = { ...notification, title: "Private Title", text: "Private Body", model: "claude-sonnet-5-5" } as unknown as RelayNotification;
-  createNotifier({ platform: "darwin", spawnProcess, env: { LANG: "zh_CN.UTF-8" } }).notify(withPrivate);
-  createNotifier({ platform: "darwin", spawnProcess, env: { LANG: "en_US.UTF-8" } }).notify(withPrivate);
+  createNotifier({ platform: "darwin", spawnProcess, language: () => "zh" }).notify(withPrivate);
+  createNotifier({ platform: "darwin", spawnProcess, language: () => "en" }).notify(withPrivate);
   expect(spawnProcess.mock.calls[0]?.[1][4]).toBe(zh);
   expect(spawnProcess.mock.calls[1]?.[1][4]).toBe(en);
   for (const call of spawnProcess.mock.calls) {
@@ -349,8 +349,8 @@ test.each<[RelayNotification, string, string]>([
   vi.setSystemTime(new Date(2026, 11, 16, 12, 0, 0));
   const spawnProcess = vi.fn().mockReturnValue(new ChildProcess());
   const withPrivate = { ...notification, title: "Private Title", text: "Private Body" } as unknown as RelayNotification;
-  createNotifier({ platform: "darwin", spawnProcess, env: { LANG: "zh_CN.UTF-8" } }).notify(withPrivate);
-  createNotifier({ platform: "darwin", spawnProcess, env: { LANG: "en_US.UTF-8" } }).notify(withPrivate);
+  createNotifier({ platform: "darwin", spawnProcess, language: () => "zh" }).notify(withPrivate);
+  createNotifier({ platform: "darwin", spawnProcess, language: () => "en" }).notify(withPrivate);
   expect(spawnProcess.mock.calls[0]?.[1][4]).toBe(zh);
   expect(spawnProcess.mock.calls[1]?.[1][4]).toBe(en);
   for (const call of spawnProcess.mock.calls) {
@@ -363,8 +363,8 @@ test.each<[RelayNotification, string, string]>([
 test("keeps the grace wording that was, for a failure that is neither a simulation nor a rate limit", () => {
   const spawnProcess = vi.fn().mockReturnValue(new ChildProcess());
   const notification: RelayNotification = { kind: "grace", harnessName: "Codex", nextHarnessName: "Claude Code", graceMs: 90_000 };
-  createNotifier({ platform: "darwin", spawnProcess, env: { LANG: "zh_CN.UTF-8" } }).notify(notification);
-  createNotifier({ platform: "darwin", spawnProcess, env: { LANG: "en_US.UTF-8" } }).notify(notification);
+  createNotifier({ platform: "darwin", spawnProcess, language: () => "zh" }).notify(notification);
+  createNotifier({ platform: "darwin", spawnProcess, language: () => "en" }).notify(notification);
   expect(spawnProcess.mock.calls[0]?.[1][4]).toBe("Codex 已达到用量限制，90 秒后尝试接力给 Claude Code。");
   expect(spawnProcess.mock.calls[1]?.[1][4]).toBe("Codex reached a usage limit. Relay to Claude Code in 90 seconds.");
 });

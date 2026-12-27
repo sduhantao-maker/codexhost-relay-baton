@@ -245,9 +245,9 @@ describe("W13 askBeforeRelay state machine", () => {
   it("formats parent mailbox messages for asking and declined", () => {
     const childAsking = makeRun("asking", { parentThreadId: "parent-1" });
     expect(parentMessage(childAsking, "zh")).toContain("codex://threads/origin");
-    expect(parentMessage(childAsking, "zh")).toContain("等待用户确认");
+    expect(parentMessage(childAsking, "zh")).toContain("等用户决定");
     expect(parentMessage(childAsking, "en")).toContain("codex://threads/origin");
-    expect(parentMessage(childAsking, "en")).toContain("waiting for your confirmation");
+    expect(parentMessage(childAsking, "en")).toContain("waiting for the user to decide");
 
     const childDeclined = makeRun("stopped", { parentThreadId: "parent-1", noteCode: "declined", note: RUN_NOTE_MESSAGES.declined });
     expect(parentMessage(childDeclined, "zh")).toContain("你选择了不接力");

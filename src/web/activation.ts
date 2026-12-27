@@ -7,7 +7,8 @@ import {
 } from "../core/limits.js";
 import { OPEN_THREAD_EVENT, RPC_METHODS } from "../core/rpc.js";
 import type { OpenThreadDetail } from "../core/rpc.js";
-import type { WebApi } from "../host/types.js";
+import type { BackendApi, WebApi } from "../host/types.js";
+import { createLanguageReport, detectLang } from "../ui/language.js";
 import { installAskCard } from "./ask-card.js";
 import { installHealth } from "./health.js";
 import { canonicalThreadLinks, createEmptyThreadLinks, validateThreadLinks } from "./thread-links.js";
@@ -70,6 +71,16 @@ export function activateFrontend(
   let stopStorage: (() => void) | undefined;
   let stopHealth: (() => void) | undefined;
   let stopAskCard: (() => void) | undefined;
+  // W28 (D31, §14): the backend writes in the language the interface is in. A report still owed goes with the next call of this
+  // entry's that works, so the entry calls the backend through here.
+  const language = createLanguageReport(api.backend, () => detectLang(doc));
+  const backend: BackendApi = {
+    async invoke(method, params) {
+      const response = await (params === undefined ? api.backend.invoke(method) : api.backend.invoke(method, params));
+      if (typeof response === "object" && response !== null && "ok" in response) language.read();
+      return response;
+    },
+  };
 
   const publish = (detail: RelayThreadLinksV1) => {
     doc.dispatchEvent(new view.CustomEvent(THREAD_LINKS_EVENT, { detail }));
@@ -118,7 +129,7 @@ export function activateFrontend(
     if (!active) return false;
     reread = false;
     try {
-      const result = await api.backend.invoke(RPC_METHODS.threadLinksGet);
+      const result = await backend.invoke(RPC_METHODS.threadLinksGet);
       if (!active || !result || typeof result !== "object" || !("ok" in result)) return false;
       const snapshot = validateThreadLinks(result.ok);
       if (!snapshot) return false;
@@ -189,6 +200,7 @@ export function activateFrontend(
     stopStorage?.();
     stopHealth?.();
     stopAskCard?.();
+    language.dispose();
     if (state.dispose === dispose) delete state.dispose;
     releaseState();
     publish(createEmptyThreadLinks());
@@ -218,9 +230,10 @@ export function activateFrontend(
     if (!active) return dispose;
   }
   requestRead();
-  stopHealth = installHealth(api, doc, mountHealth);
+  language.changed();
+  stopHealth = installHealth({ backend }, doc, mountHealth);
   if (!active) stopHealth();
-  stopAskCard = installAskCard(api, doc, mountHealth);
+  stopAskCard = installAskCard({ backend, navigate: api.navigate }, doc, mountHealth, language.changed);
   if (!active) stopAskCard();
   return dispose;
 }

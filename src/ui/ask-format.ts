@@ -65,6 +65,17 @@ export function formatUnavailableReason(option: AskStepOption, now: number, lang
 }
 
 /**
+ * W27 (§14). The words on the button that asks the conversation to carry on in itself: what it does, and on the right, when: at the time
+ * its quota is back, or at once when it is.
+ */
+export function formatResume(resume: { retryAt?: number }, now: number, lang: UiLang): { label: string; when: string } {
+  const label = trUi(lang, "恢复后在原对话继续", "Continue here once quota is back");
+  if (resume.retryAt === undefined) return { label, when: trUi(lang, "现在就继续", "now") };
+  const when = formatWhen(resume.retryAt, now, lang);
+  return { label, when: lang === "zh" ? `约 ${when}` : `~${when}` };
+}
+
+/**
  * D27. Whether this question is about a failure that was simulated (`dev.simulateFailure`: asked for, not judged). The question is about
  * the failure of the baton that failed last, which is the one the relay hands on from, so it is that baton's rule that says so: a run that
  * began as a simulation and was relayed, and then hit a real limit in a later baton, asks about a real failure.
@@ -87,7 +98,8 @@ export function formatQuotaSource(
   const who = model ? `${name} · ${model}` : name;
   // A simulated failure marks no pool, whatever the table holds.
   const limit = pools === undefined || last.failureRule === SIMULATED_RULE ? undefined : modelLimitOf(last, pools, now);
-  if (limit) return `${who} · ${formatModelLimit(limit.modelId, limit.retryAt, now, lang)}`;
+  // W27: the limit's words name the model, so when it is the baton's own it is not written before them as well.
+  if (limit) return `${limit.modelId === last.modelId ? name : who} · ${formatModelLimit(limit.modelId, limit.retryAt, now, lang)}`;
   const label = last.failureRule === undefined ? undefined : ruleLabel(last.failureRule);
   if (label) return `${who} · ${lang === "zh" ? label[0] : label[1]}`;
   return lang === "zh" ? `${who} 额度用完` : `${who} ran out of quota`;

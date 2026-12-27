@@ -1351,6 +1351,26 @@ ${customStepCss(".relay-baton-page")}
   align-items: center;
   gap: 8px;
 }
+/* W27: the row that carries on in the original conversation takes the whole width; on a narrow screen its words wrap, the time stays right. */
+.relay-baton-page .rb-btn.rb-ask-resume {
+  width: 100%;
+  height: auto;
+  min-height: 28px;
+  padding: 5px 12px;
+  justify-content: space-between;
+  gap: 10px;
+  white-space: normal;
+  text-align: start;
+}
+.relay-baton-page .rb-ask-resume-text {
+  min-width: 0;
+}
+.relay-baton-page .rb-ask-resume-when {
+  flex: none;
+  font-size: 11.5px;
+  color: var(--rb-text-2);
+  white-space: nowrap;
+}
 .relay-baton-page .rb-ask-picker {
   display: flex;
   flex-direction: column;

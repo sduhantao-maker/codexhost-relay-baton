@@ -1,4 +1,6 @@
-import { defaultModelsOf, describeAsking, isCustomStep, previewNextStep, selectChain, validCustomChoice } from "../core/chain.js";
+import {
+  defaultModelsOf, describeAsking, isCustomStep, isRunningInPlace, isWaitingInPlace, previewNextStep, selectChain, validCustomChoice,
+} from "../core/chain.js";
 import type { DefaultModels } from "../core/chain.js";
 import {
   MAX_CHAIN_ID_LENGTH, MAX_CHAIN_NAME_CODE_UNITS, MAX_CHAINS,
@@ -14,6 +16,7 @@ import type { Chain, PersistedState, PoolState, RelayRun, Settings, Step } from 
 import { clearPoolManually } from "../core/pools.js";
 import type { Clock } from "../core/ports.js";
 import { maskSecrets } from "../core/redact.js";
+import type { PackageLanguage } from "../core/package.js";
 import { RPC_METHODS } from "../core/rpc.js";
 import type {
   CustomChoice, HarnessIcons, RpcError, RpcMethod, RpcResult, RpcReturns, RpcSuccess, RunAnswerChoice, RunSummary, StateSnapshot, WatchedThread,
@@ -52,6 +55,10 @@ export interface RpcRuntime {
   dryRunStart(threadId: string): RpcReturns["dryRun.start"];
   dryRunGet(jobId: string): RpcReturns["dryRun.get"];
   simulateFailure(threadId: string, signal?: AbortSignal): Promise<RpcReturns["dev.simulateFailure"]>;
+  /** W28 (§15). The language to answer in, as it is now. */
+  language(): PackageLanguage;
+  /** W28 (§16). Takes the language an interface is in, and keeps it on file when it changes. */
+  reportLanguage(language: PackageLanguage): Promise<void>;
 }
 
 const messages: Record<ErrorCode, [en: string, zh: string]> = {
@@ -84,16 +91,15 @@ export class RpcFailure extends Error {
   }
 }
 
-export function rpcError(code: ErrorCode, reason?: RpcErrorReason): RpcError {
-  const locale = process.env.LC_ALL || process.env.LC_MESSAGES || process.env.LANG || "";
-  const language = locale.startsWith("zh") ? 1 : 0;
+export function rpcError(code: ErrorCode, language: PackageLanguage, reason?: RpcErrorReason): RpcError {
+  const at = language === "zh" ? 1 : 0;
   const message = reason === "enableWithoutSteps"
-    ? ["Add an enabled step to a relay chain before enabling Relay Baton.", "请先在接力链中添加已启用的步骤。"][language]!
+    ? ["Add an enabled step to a relay chain before enabling Relay Baton.", "请先在接力链中添加已启用的步骤。"][at]!
     : reason === "parentsUnknown"
-      ? ["Parent-child relationships have not finished checking yet. Wait a few seconds and try again.", "父子关系还没查完，稍等几秒再试。"][language]!
+      ? ["Parent-child relationships have not finished checking yet. Wait a few seconds and try again.", "父子关系还没查完，稍等几秒再试。"][at]!
       : reason === "turnUnreadable"
-        ? ["Could not read this turn's content. Try again later.", "读不到这一轮的内容，稍后再试。"][language]!
-        : messages[code][language];
+        ? ["Could not read this turn's content. Try again later.", "读不到这一轮的内容，稍后再试。"][at]!
+        : messages[code][at];
   return { error: { code, message } };
 }
 
@@ -243,7 +249,7 @@ function parseChain(value: unknown): Chain {
 
 function parseAnswerChoice(value: unknown): RunAnswerChoice {
   const record = asRecord(value);
-  if (record.kind === "plan" || record.kind === "decline") {
+  if (record.kind === "plan" || record.kind === "decline" || record.kind === "resume") {
     namedFields(record, ["kind"]);
     return { kind: record.kind };
   }
@@ -287,6 +293,7 @@ export function summarizeRun(run: RelayRun, pools: Readonly<Record<string, PoolS
     ...(run.retryAt === undefined ? {} : { retryAt: run.retryAt }),
     ...(run.deadlineAt === undefined ? {} : { deadlineAt: run.deadlineAt }),
     ...(run.state !== "asking" ? {} : { asking: describeAsking(run, pools, now, defaults) }),
+    ...(isWaitingInPlace(run) || isRunningInPlace(run) ? { inPlace: true as const } : {}),
     batons: run.batons.map(({ threadId, harnessId, modelId, startedAt, endedAt, outcome, failureRule, pool }) => ({
       threadId, harnessId, startedAt, pool,
       ...(modelId === undefined ? {} : { modelId }),
@@ -381,22 +388,24 @@ function readState(runtime: RpcRuntime): StateSnapshot {
 
 function readiness(runtime: RpcRuntime, write: boolean): RpcError | undefined {
   const { health } = runtime.getHealth();
-  if (health === "loading") return rpcError("LOADING");
-  if (write && (health === "faulted" || health === "stateUnreadable")) return rpcError("FROZEN");
+  if (health === "loading") return rpcError("LOADING", runtime.language());
+  if (write && (health === "faulted" || health === "stateUnreadable")) return rpcError("FROZEN", runtime.language());
   return undefined;
 }
 
-function handleError(error: unknown): RpcError {
-  if (error instanceof RpcFailure) return rpcError(error.code, error.reason);
+function handleError(error: unknown, language: PackageLanguage): RpcError {
+  if (error instanceof RpcFailure) return rpcError(error.code, language, error.reason);
   if (error instanceof StoreError) {
-    if (error.code === "STATE_FULL") return rpcError("TOO_LARGE");
-    if (error.code === "INVALID_DATA") return rpcError("INVALID");
-    if (error.code === "STALE") return rpcError("STALE");
+    if (error.code === "STATE_FULL") return rpcError("TOO_LARGE", language);
+    if (error.code === "INVALID_DATA") return rpcError("INVALID", language);
+    if (error.code === "STALE") return rpcError("STALE", language);
   }
-  return rpcError("PERSIST_FAILED");
+  return rpcError("PERSIST_FAILED", language);
 }
 
 export function registerRpc(ctx: Pick<BackendContext, "handle">, runtime: RpcRuntime): void {
+  const fail = (code: ErrorCode, reason?: RpcErrorReason) => rpcError(code, runtime.language(), reason);
+
   function register<M extends RpcMethod>(
     method: M,
     handle: (params: unknown, signal: AbortSignal) => RpcResult<RpcSuccess[M]> | Promise<RpcResult<RpcSuccess[M]>>,
@@ -410,14 +419,14 @@ export function registerRpc(ctx: Pick<BackendContext, "handle">, runtime: RpcRun
       const deadline = new Promise<RpcError>((resolve) => {
         cancel = runtime.clock.setTimeout(() => {
           abort.abort();
-          resolve(rpcError("TIMEOUT"));
+          resolve(fail("TIMEOUT"));
         }, RPC_HANDLER_TIMEOUT_MS);
       });
       try {
         const response = await Promise.race([handle(params, abort.signal), deadline]);
-        return jsonBytes(response) <= MAX_RPC_RETURN_BYTES ? response : rpcError("TOO_LARGE");
+        return jsonBytes(response) <= MAX_RPC_RETURN_BYTES ? response : fail("TOO_LARGE");
       } catch (error) {
-        return handleError(error);
+        return handleError(error, runtime.language());
       } finally {
         abort.abort();
         cancel();
@@ -445,15 +454,15 @@ export function registerRpc(ctx: Pick<BackendContext, "handle">, runtime: RpcRun
     change: (settings: Settings) => unknown,
   ): Promise<RpcReturns["settings.update"]> {
     assertCount(expected);
-    if (expected !== runtime.getSettingsRevision()) return rpcError("STALE");
+    if (expected !== runtime.getSettingsRevision()) return fail("STALE");
     const current = runtime.getSettings();
     const next = parseSettings(change(current));
     const { chains } = runtime.getState();
     if (next.defaultChainId !== current.defaultChainId && !chains.some((chain) => chain.id === next.defaultChainId)) {
-      return rpcError("NOT_FOUND");
+      return fail("NOT_FOUND");
     }
     if (next.enabled && !current.enabled && !chains.some((chain) => chain.steps.some((step) => step.enabled))) {
-      return rpcError("INVALID", "enableWithoutSteps");
+      return fail("INVALID", "enableWithoutSteps");
     }
     await runtime.writeSettings(next);
     return { ok: { settings: runtime.getSettings(), settingsRevision: runtime.getSettingsRevision() } };
@@ -465,7 +474,7 @@ export function registerRpc(ctx: Pick<BackendContext, "handle">, runtime: RpcRun
   ): Promise<RpcReturns["chains.save"]> {
     assertCount(expected);
     const state = runtime.getState();
-    if (expected !== state.revision) return rpcError("STALE");
+    if (expected !== state.revision) return fail("STALE");
     const chains = change(state.chains);
     const committed = await runtime.writeState({ ...state, chains });
     return { ok: { chains: committed.chains, revision: committed.revision } };
@@ -553,7 +562,7 @@ export function registerRpc(ctx: Pick<BackendContext, "handle">, runtime: RpcRun
     assertCount(expectVersion);
     const state = runtime.getState();
     const changed = clearPoolManually(state, pool, expectVersion);
-    if (changed.status === "stale") return rpcError("STALE");
+    if (changed.status === "stale") return fail("STALE");
     const { pools } = await runtime.writeState({ ...state, ...changed.state });
     runtime.poolsChanged();
     return { ok: { pools } };
@@ -571,6 +580,13 @@ export function registerRpc(ctx: Pick<BackendContext, "handle">, runtime: RpcRun
     const { jobId } = namedFields(params, ["jobId"]);
     assertId(jobId);
     return runtime.dryRunGet(jobId);
+  }, "read");
+  // W28 (§13): refused while loading, as a read is; the interface then reports again after its next read that works.
+  register(methods.uiLanguage, async (params) => {
+    const { language } = namedFields(params, ["language"]);
+    assertValid(language === "zh" || language === "en");
+    await runtime.reportLanguage(language);
+    return { ok: {} };
   }, "read");
   register(methods.devSimulateFailure, (params, signal) => {
     const { threadId } = namedFields(params, ["threadId"]);

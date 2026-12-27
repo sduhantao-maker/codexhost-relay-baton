@@ -4,6 +4,7 @@ import { homedir } from "node:os";
 import path from "node:path";
 import { prunePins } from "../core/chain.js";
 import { isConversationExcluded } from "../core/exclusion.js";
+import { environmentLanguage } from "../core/language.js";
 import {
   DEFAULT_GRACE_MS, DEFAULT_MAX_HOPS, DRY_RUN_TTL_MS, GAP_CHECK_INTERVAL_MS, HEALTH_POLL_INTERVAL_MS,
   HOST_CREDENTIALS_RETRY_MS, HOST_READ_TIMEOUT_MS, KEEP_AWAKE_RELEASE_DELAY_MS, MAX_DRY_RUN_JOBS,
@@ -11,6 +12,7 @@ import {
 } from "../core/limits.js";
 import { isTerminal } from "../core/machine.js";
 import type { PersistedState, Settings } from "../core/model.js";
+import type { PackageLanguage } from "../core/package.js";
 import { defaultModelsOf } from "../core/chain.js";
 import { getPool } from "../core/pools.js";
 import type {
@@ -26,8 +28,9 @@ import { guard, registerProcessGuards } from "../node/guard.js";
 import { createHostLogReader } from "../node/host-log.js";
 import { createKeepAwake } from "../node/keep-awake.js";
 import { createLinksStore, type LinksStore } from "../node/links-store.js";
-import { createNotifier } from "../node/notify.js";
+import { createNotifier, type NotifierOptions } from "../node/notify.js";
 import { createStore, StoreError } from "../node/store.js";
+import { createUiLanguageStore, type UiLanguageStore } from "../node/ui-language-store.js";
 import { createWorkspaceProbe } from "../node/workspace.js";
 import { BalanceWatch, withBalance } from "./balance.js";
 import { createBackendLog, repeat, TimeoutError, withTimeout, WorkspaceResolver, type BackendLog } from "./background.js";
@@ -53,13 +56,17 @@ export interface BackendOptions {
   api?: HostApi;
   store?: StateStore;
   linksStore?: LinksStore;
+  uiLanguageStore?: UiLanguageStore;
   workspace?: WorkspaceProbe;
   hostLog?: HostLogReader;
   notifier?: Notifier;
+  /** W28: how the backend's own notifier reaches the system, when none is passed. */
+  notifications?: Omit<NotifierOptions, "language">;
   keepAwake?: KeepAwake;
   homeDir?: string;
   registerGuards?: boolean;
-  language?: "zh" | "en";
+  /** A test's fixed language: it comes before what an interface reports and before the environment. */
+  language?: PackageLanguage;
   /** W21 (D26). The backend's memory of conversations' own roles; a test passes one that forgets or one that records. */
   threadRoles?: ThreadRoles;
 }
@@ -110,6 +117,14 @@ async function supportsDataDir(home: string, directory: string): Promise<boolean
 
 const isMissing = (error: unknown): boolean => error instanceof Error && "code" in error && error.code === "THREAD_NOT_FOUND";
 
+/** What the log keeps of a failed file operation: its code, or else the name of the error. Never its message. */
+function errorCategoryOf(error: unknown): string {
+  const code: unknown = typeof error === "object" && error !== null && "code" in error ? error.code : undefined;
+  return typeof code === "string" && /^[A-Za-z0-9._-]{1,64}$/u.test(code)
+    ? code
+    : error instanceof Error && /^[A-Za-z_$][A-Za-z0-9_$]{0,63}$/u.test(error.name) ? error.name : "UNKNOWN";
+}
+
 type DryResult = NonNullable<Awaited<ReturnType<Orchestrator["buildDryRun"]>>>;
 type DryJob = { expiresAt: number; cancelled: () => void; status: "running" | "failed" | "done"; result?: DryResult };
 
@@ -117,12 +132,16 @@ export function activate(ctx: BackendContext, options: BackendOptions = {}) {
   const clock = options.clock ?? wallClock;
   const homeDir = options.homeDir ?? homedir();
   const workspace = options.workspace ?? createWorkspaceProbe();
-  const notifier = options.notifier ?? createNotifier();
+  const environment = environmentLanguage(process.env);
+  // W28 (D31, §15): what an interface entry reported last. The file keeps it for the next start.
+  let reported: PackageLanguage | undefined;
+  /** Asked at every write, so that what is written follows the interface. */
+  const language = (): PackageLanguage => options.language ?? reported ?? environment;
+  const notifier = options.notifier ?? createNotifier({ ...options.notifications, language });
   const keepAwake = options.keepAwake ?? createKeepAwake();
   const hostLog = options.hostLog ?? createHostLogReader({ homeDir, clock });
-  const locale = process.env.LC_ALL || process.env.LC_MESSAGES || process.env.LANG || "";
-  const language = options.language ?? (locale.startsWith("zh") ? "zh" : "en");
   const store = options.store ?? createStore(ctx.dataDir);
+  const uiLanguageStore = options.uiLanguageStore ?? createUiLanguageStore(ctx.dataDir);
   const scheduler = new Scheduler(clock);
   // W21 (D26, §10): what reads and list rows said of each conversation's own role. In memory only; a new host run starts over.
   const threadRoles = options.threadRoles ?? new ThreadRoles();
@@ -251,6 +270,11 @@ export function activate(ctx: BackendContext, options: BackendOptions = {}) {
       return { ...page, threads: page.threads.map((row) => row.title === undefined ? row : { ...row, title: maskSecrets(row.title) }) };
     },
     sendMailbox: (id, message) => rawApi.sendMailbox(id, message),
+    async sendTurn(id, message, permit) {
+      const result = await rawApi.sendTurn(id, message, permit);
+      if (result.outcome === "failed" && result.errorCode === "CREDENTIALS_REJECTED") updateConnection({ health: "credentialsRejected" });
+      return result;
+    },
     watchThread: (id, notifyId, timeoutMs) => rawApi.watchThread(id, notifyId, timeoutMs),
     listChildren: async (id, query) => noteRoles(await rawApi.listChildren(id, query)),
     listFolderThreads: async (cwd, query) => noteRoles(await rawApi.listFolderThreads(cwd, query)),
@@ -530,14 +554,28 @@ export function activate(ctx: BackendContext, options: BackendOptions = {}) {
     if (result) job.result = result;
   }, { log });
 
+  const fail = (code: Parameters<typeof rpcError>[0]) => rpcError(code, language());
+
+  /** W28 (§16). Written only when it changes. A write that fails costs a log line, and the report is used all the same. */
+  async function reportLanguage(next: PackageLanguage): Promise<void> {
+    if (next === reported) return;
+    reported = next;
+    if (phase === "unsupportedDataDir" || !writable()) return;
+    try {
+      await uiLanguageStore.write(next);
+    } catch (error) {
+      log({ taskName: "uiLanguageWrite", errorCategory: errorCategoryOf(error) });
+    }
+  }
+
   function dryRunStart(threadId: string): RpcReturns["dryRun.start"] {
-    if (!operational()) return rpcError("CONFLICT");
+    if (!operational()) return fail("CONFLICT");
     for (const [id, job] of dryJobs) {
       if (clock.now() < job.expiresAt) continue;
       job.cancelled();
       dryJobs.delete(id);
     }
-    if (dryJobs.size >= MAX_DRY_RUN_JOBS) return rpcError("CONFLICT");
+    if (dryJobs.size >= MAX_DRY_RUN_JOBS) return fail("CONFLICT");
     const jobId = randomUUID();
     const expiresAt = clock.now() + DRY_RUN_TTL_MS;
     const cancelled = clock.setTimeout(() => { dryJobs.delete(jobId); }, DRY_RUN_TTL_MS);
@@ -556,18 +594,18 @@ export function activate(ctx: BackendContext, options: BackendOptions = {}) {
     }),
     getHarnesses: () => withBalance(catalog.snapshot(), balance.reading()), getHarnessIcons: catalog.icons, getThreadLinks: () => links.links.snapshot,
     chainDeleted: () => { void guardedPruneChainPins(); },
-    writeState, writeSettings,
+    writeState, writeSettings, language, reportLanguage,
     async updateRun(id, action) {
       const run = state.runs.find((item) => item.id === id);
-      if (!run) return rpcError("NOT_FOUND");
+      if (!run) return fail("NOT_FOUND");
       if (action === "cancel") {
         if (run.state === "stopped") return { ok: summarizeRun(run, state.pools, clock.now(), defaultModelsOf(catalog.snapshot().harnesses)) };
-        if (run.state !== "grace" && run.state !== "asking" && run.state !== "packing" && run.state !== "queued" && run.state !== "waitingReset") return rpcError("CONFLICT");
+        if (run.state !== "grace" && run.state !== "asking" && run.state !== "packing" && run.state !== "queued" && run.state !== "waitingReset") return fail("CONFLICT");
       } else if (!run.hold || !isTerminal(run.state)) {
-        return rpcError("CONFLICT");
+        return fail("CONFLICT");
       }
       const next = orchestrator.runAction(state, id, action === "cancel" ? "runs.cancel" : "runs.release");
-      if (next === state) return rpcError("CONFLICT");
+      if (next === state) return fail("CONFLICT");
       const summary = summarizeRun(next.runs.find((item) => item.id === id)!, next.pools, clock.now(), defaultModelsOf(catalog.snapshot().harnesses));
       await writeState(next);
       orchestrator.stateChanged();
@@ -575,10 +613,10 @@ export function activate(ctx: BackendContext, options: BackendOptions = {}) {
     },
     async answerRun(id, choice) {
       const run = state.runs.find((item) => item.id === id);
-      if (!run) return rpcError("NOT_FOUND");
-      if (run.state !== "asking") return rpcError("CONFLICT");
+      if (!run) return fail("NOT_FOUND");
+      if (run.state !== "asking") return fail("CONFLICT");
       const { state: next, plan } = orchestrator.answerRun(state, id, choice);
-      if (next === state || !plan) return rpcError("CONFLICT");
+      if (next === state || !plan) return fail("CONFLICT");
       await writeState(next);
       orchestrator.commitPlan(plan);
       const committed = state.runs.find((item) => item.id === id) ?? plan.run;
@@ -605,6 +643,13 @@ export function activate(ctx: BackendContext, options: BackendOptions = {}) {
       return;
     }
     logToFile ??= createBackendLog(ctx.dataDir);
+    // W28 (§16): read before anything is written, so that what the start-up writes is already in the language on file.
+    try {
+      reported = await uiLanguageStore.read();
+    } catch (error) {
+      log({ taskName: "uiLanguageRead", errorCategory: errorCategoryOf(error) });
+    }
+    if (stopped || phase !== "loading") return;
     const [stored, values] = await Promise.allSettled([
       store.readState(),
       withTimeout(clock, HOST_READ_TIMEOUT_MS, Promise.resolve().then(() => ctx.readSettings()), settingsTimers),
@@ -647,11 +692,7 @@ export function activate(ctx: BackendContext, options: BackendOptions = {}) {
       if (savedLinks) links.restore(savedLinks);
     } catch (error) {
       if (stopped || phase !== "loading") return;
-      const code: unknown = typeof error === "object" && error !== null && "code" in error ? error.code : undefined;
-      const errorCategory = typeof code === "string" && /^[A-Za-z0-9._-]{1,64}$/u.test(code)
-        ? code
-        : error instanceof Error && /^[A-Za-z_$][A-Za-z0-9_$]{0,63}$/u.test(error.name) ? error.name : "UNKNOWN";
-      log({ taskName: "linksSnapshotRead", errorCategory });
+      log({ taskName: "linksSnapshotRead", errorCategory: errorCategoryOf(error) });
     }
     await transact(() => writeState(orchestrator.applySettings(state, settings)));
     if (stopped || phase !== "loading") return;

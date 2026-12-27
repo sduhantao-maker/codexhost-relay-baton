@@ -34,10 +34,10 @@ describe("the first message to the parent says what kind of failure it was", () 
   const link = "codex://threads/child-1";
   const zhReal = (state: "grace" | "asking") => state === "grace"
     ? `[接力棒] 子对话 ${link} 额度用完。接力棒会按接力链让下一步接着做，新会话挂在你下面，不用重新派。结束时会再通知你。`
-    : `[接力棒] 子对话 ${link} 额度用完。接力棒正在等待用户确认下一步，确认后新会话会挂在你下面，不用重新派。结束时会再通知你。`;
+    : `[接力棒] 子对话 ${link} 额度用完。接力棒正在等用户决定：可能开一个新会话挂在你下面，也可能等额度恢复后由它自己接着做。都不用重新派。结束时会再通知你。`;
   const enReal = (state: "grace" | "asking") => state === "grace"
     ? `[Relay Baton] Child conversation ${link} ran out of quota. The next step in the relay chain will continue in a new child conversation under you. Please do not delegate again. You will be notified when the relay ends.`
-    : `[Relay Baton] Child conversation ${link} ran out of quota. Relay Baton is waiting for your confirmation before starting the next child conversation under you. Please do not delegate again. You will be notified when the relay ends.`;
+    : `[Relay Baton] Child conversation ${link} ran out of quota. Relay Baton is waiting for the user to decide: a new conversation may take over under you, or this one may carry on by itself once its quota is back. Either way, please do not delegate again. You will be notified when the relay ends.`;
 
   it.each<["grace" | "asking"]>([["grace"], ["asking"]])("writes \"simulated\" in the %s message, in both languages", (state) => {
     const simulated = run({ state, ...failedBy("simulated") });
@@ -47,7 +47,7 @@ describe("the first message to the parent says what kind of failure it was", () 
     expect(parentMessage(simulated, "en")).toContain("simulated");
     // The relay is real, so the rest of the message, "do not delegate again" included, is the same.
     expect(parentMessage(simulated, "zh")).toContain("不用重新派");
-    expect(parentMessage(simulated, "en")).toContain("Please do not delegate again.");
+    expect(parentMessage(simulated, "en")).toMatch(/please do not delegate again\./iu);
   });
 
   it.each<["grace" | "asking", string | undefined]>([

@@ -505,7 +505,8 @@ it.each(["messagesThrow", "turnMissing"] as const)(
     const previousLcMessages = process.env.LC_MESSAGES;
     process.env.LC_ALL = "zh_CN.UTF-8";
     try {
-      h = await fixture();
+      // W28: a language the fixture fixes comes before the environment, so leave it to the environment.
+      h = await fixture({ followUi: true });
       await h.seed();
       h.host.add("origin");
       h.host.status("origin", "completed");

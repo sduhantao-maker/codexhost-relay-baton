@@ -371,7 +371,7 @@ describe("W26 restart restoration and immediate baton publication", () => {
   });
 
   it("publishes a baton confirmed after startup immediately with its harnessId and redacted relay title, while startup runs without a snapshot still wait for a folder list", () => {
-    const links = new ThreadLinks((title) => title.replace("custom-secret", "[redacted]"), "zh");
+    const links = new ThreadLinks((title) => title.replace("custom-secret", "[redacted]"), () => "zh");
     const startupRun = run("old-origin", "old-next", 10);
     links.setPersistedRuns([startupRun]);
     // Startup run absent from links.json still waits for a folder list.
@@ -419,6 +419,17 @@ describe("W26 restart restoration and immediate baton publication", () => {
       harnessId: "pi",
       title: "接力 2 · Task host-token=*** [redacted]",
     });
+  });
+
+  it("names each new session in the language of the time it is confirmed (W28)", () => {
+    let language: "zh" | "en" = "zh";
+    const links = new ThreadLinks((title) => title, () => language);
+    links.setPersistedRuns([]);
+    links.setPersistedRuns([run("first-origin", "first-next", 10)]);
+    language = "en";
+    links.setPersistedRuns([run("first-origin", "first-next", 10), { ...run("second-origin", "second-next", 20), id: "second-run" }]);
+    expect(links.snapshot.endpoints["first-next"]?.title).toBe("接力 1 · private run title");
+    expect(links.snapshot.endpoints["second-next"]?.title).toBe("Relay 1 · private run title");
   });
 
   it("persists snapshots on revision change, logs write failure once without retrying, and writes again on the next change", async () => {
@@ -495,7 +506,7 @@ describe("W26 restart restoration and immediate baton publication", () => {
   });
 
   it("fills missing origin title (redacted and truncated to 160 code units) and harnessId from run.origin on immediate hop-1 publication without overwriting already-known metadata", () => {
-    const links = new ThreadLinks((title) => title.replace("custom-secret", "[redacted]"), "en");
+    const links = new ThreadLinks((title) => title.replace("custom-secret", "[redacted]"), () => "en");
     links.setPersistedRuns([]);
 
     // Hop 1 with unseen origin: title is redacted and truncated to 160 code units, harnessId is copied, status is unknown.

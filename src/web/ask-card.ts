@@ -8,6 +8,7 @@ import {
   formatCustomReminder,
   formatGroupTitle,
   formatQuotaSource,
+  formatResume,
   formatStepTitle,
   formatUnavailableReason,
   isSimulatedAsk,
@@ -15,6 +16,7 @@ import {
   type UiLang,
 } from "../ui/ask-format.js";
 import { agentIconCss, createAgentIcon } from "../ui/agent-icon.js";
+import { detectLang } from "../ui/language.js";
 import { createCustomStepForm, customStepCss, defaultDraft } from "../ui/custom-step.js";
 import type { CustomDraft } from "../ui/custom-step.js";
 import { applyPageLook, pageTokenCss } from "../ui/page-tokens.js";
@@ -300,6 +302,27 @@ ${SOLID_MEDIA} {
 .rb-ask-host .rb-btn.rb-secondary:not(:disabled):hover {
   background: var(--rb-control-hover);
 }
+/* W27: the row that carries on in the original conversation takes the whole width; on a narrow screen its words wrap, the time stays right. */
+.rb-ask-host .rb-btn.rb-ask-resume {
+  width: 100%;
+  height: auto;
+  min-height: 28px;
+  padding: 5px 10px;
+  justify-content: space-between;
+  gap: 10px;
+  white-space: normal;
+  text-align: start;
+}
+.rb-ask-host .rb-ask-resume-text {
+  min-width: 0;
+}
+.rb-ask-host .rb-ask-resume-when {
+  flex: none;
+  font-size: 11.5px;
+  color: var(--rb-text-2);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
 .rb-ask-host .rb-btn.rb-danger-text {
   color: var(--rb-danger);
 }
@@ -437,12 +460,6 @@ function detectDark(doc: Document): boolean {
     (!/\blight\b/u.test(scheme) && Boolean(view?.matchMedia?.("(prefers-color-scheme: dark)").matches));
 }
 
-function detectLang(doc: Document): UiLang {
-  const root = doc.documentElement;
-  const view = doc.defaultView;
-  return /^zh(?:-|$)/iu.test(root.lang || view?.navigator.language || "") ? "zh" : "en";
-}
-
 function el<K extends keyof HTMLElementTagNameMap>(
   doc: Document,
   tag: K,
@@ -462,6 +479,8 @@ export function installAskCard(
   api: Pick<WebApi, "backend" | "navigate">,
   doc: Document,
   mount: (region: HTMLElement) => (() => void) | undefined,
+  /** W28: told when the root's attributes change, its `lang` among them. */
+  onRootChange?: () => void,
 ): () => void {
   const view = doc.defaultView;
   if (!view) return () => {};
@@ -731,6 +750,21 @@ export function installAskCard(
         el(doc, "div", { class: "rb-ask-actions" }, planBtn, chooseBtn, declineBtn),
       );
 
+      // W27: on a row of its own, as secondary as "Choose another": wait for this conversation's quota and carry on in it.
+      if (asking.resume) {
+        const words = formatResume(asking.resume, now, lang);
+        const resumeBtn = el(doc, "button", {
+          type: "button",
+          class: "rb-btn rb-secondary rb-ask-resume",
+          "data-ask-resume": run.id,
+          disabled: busy,
+        }, el(doc, "span", { class: "rb-ask-resume-text" }, words.label), el(doc, "span", { class: "rb-ask-resume-when" }, words.when));
+        resumeBtn.addEventListener("click", () => {
+          void answer(run.id, { kind: "resume" });
+        });
+        row.append(resumeBtn);
+      }
+
       if (pickerOpen) {
         const picker = el(doc, "div", {
           class: "rb-ask-picker",
@@ -853,7 +887,9 @@ export function installAskCard(
 
   const observer = typeof view.MutationObserver === "function"
     ? new view.MutationObserver(() => {
-      if (!disposed) render();
+      if (disposed) return;
+      render();
+      onRootChange?.();
     })
     : undefined;
   observer?.observe(doc.documentElement, {

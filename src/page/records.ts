@@ -2,7 +2,7 @@ import { GROUP_MEMBER_RULE, GROUP_SEAT_UNKNOWN_RULE } from "../core/group.js";
 import type { Attempt, Baton, Incident, RunState } from "../core/model.js";
 import { RPC_METHODS } from "../core/rpc.js";
 import type { RunSummary } from "../core/rpc.js";
-import { formatCustomReminder, formatQuotaSource, formatStepTitle, formatUnavailableReason } from "../ui/ask-format.js";
+import { formatCustomReminder, formatQuotaSource, formatResume, formatStepTitle, formatUnavailableReason } from "../ui/ask-format.js";
 import { createCustomStepForm, defaultDraft } from "../ui/custom-step.js";
 import type { CustomDraft } from "../ui/custom-step.js";
 import { ruleLabel } from "../ui/rule-labels.js";
@@ -24,6 +24,12 @@ const stateLabels: Record<RunState, [string, string]> = {
   stopped: ["已停止", "Stopped"],
   needsUser: ["需要核对", "Needs review"],
 };
+/** W27 (§14). A run that waits to carry on in its own conversation, or does, says so instead of the words of its state. */
+function stateLabel(run: RunSummary): [string, string] {
+  if (run.inPlace && run.state === "waitingReset") return ["等额度恢复，之后在原对话继续", "Waiting for quota, then continues in place"];
+  if (run.inPlace && run.state === "running") return ["已在原对话继续", "Continuing in place"];
+  return stateLabels[run.state];
+}
 const attemptLabels: Record<Attempt["outcome"], [string, string]> = {
   pending: ["等待结果", "Awaiting result"],
   notSent: ["未发送", "Unsent"],
@@ -78,6 +84,11 @@ export const noteLabels: Readonly<Record<string, readonly [string, string]>> = {
   ],
   groupSeatChanged: ["群里已经换掉了这个成员，接力停下了", "The member was already replaced in the group, so the relay stopped."],
   declined: ["你选择了不接力", "You chose not to relay."],
+  resumed: ["额度恢复后，原对话已接着做完", "The original conversation carried on and finished after its quota came back."],
+  resumeFailed: [
+    "额度应该已恢复，但没能在原对话里继续，请自己去发一句",
+    "The quota should be back, but the message to continue could not be sent. Please continue the conversation yourself.",
+  ],
 };
 const cancellable = new Set<RunState>(["grace", "packing", "queued", "waitingReset"]);
 const terminal = new Set<RunState>(["done", "stopped", "needsUser"]);
@@ -222,7 +233,7 @@ function statusIcon(ctx: ViewContext, run: RunSummary, group: boolean): HTMLElem
   const { doc, lang } = ctx;
   const tone = run.hold || run.state === "needsUser" || run.state === "asking" ? "warn" : run.sendRevoked || run.state === "stopped" ? "muted"
     : run.state === "done" ? "ok" : "accent";
-  const label = tr(lang, ...stateLabels[run.state]);
+  const label = tr(lang, ...stateLabel(run));
   const symbol = group ? icon(doc, "users") : tone === "accent" ? h(doc, "span", { class: "rb-dot accent" })
     : icon(doc, tone === "warn" ? "alert" : tone === "ok" ? "check" : "x");
   return h(doc, "span", { class: `rb-st ${tone}`, role: "img", "aria-label": label, title: label }, symbol);
@@ -250,7 +261,7 @@ function reviewCallout(ctx: ViewContext, run: RunSummary, target: string): HTMLE
 function runBar(ctx: ViewContext, run: RunSummary): HTMLElement {
   const { doc, lang } = ctx;
   const bar = h(doc, "div", { class: "rb-rec-bar" });
-  if (!terminal.has(run.state)) bar.append(h(doc, "span", {}, tr(lang, ...stateLabels[run.state])));
+  if (!terminal.has(run.state)) bar.append(h(doc, "span", {}, tr(lang, ...stateLabel(run))));
   if (run.sendRevoked) bar.append(h(doc, "span", {}, tr(lang, "已撤销后续起跑。", "Further starts were revoked.")));
   for (const [at, label] of [
     [run.graceUntil, tr(lang, "宽限到", "Grace ends")],
@@ -329,7 +340,7 @@ function runTimeline(ctx: ViewContext, run: RunSummary, attempts: RunAttempt[], 
     if (seatedAt !== undefined && baton === seated) events.push({ at: seatedAt, attempt, order: 2, node: seatRow(seatedAt, baton) });
     // A successful last baton and its final reason can describe the very same event.
     if (baton === run.batons.at(-1) && baton.outcome === "completed" && !baton.failureRule &&
-        baton.endedAt === run.stateSince && run.noteCode === "completed") continue;
+        baton.endedAt === run.stateSince && (run.noteCode === "completed" || run.noteCode === "resumed")) continue;
     if (baton.endedAt !== undefined || baton.outcome || baton.failureRule) {
       const at = baton.endedAt ?? baton.startedAt;
       const outcome = baton.outcome ? tr(lang, ...batonLabels[baton.outcome]) : tr(lang, "一棒结束", "Baton ended");
@@ -418,6 +429,22 @@ function askingPanel(ctx: ViewContext, run: RunSummary, ask: AskUi): HTMLElement
     summary,
     h(doc, "div", { class: "rb-ask-actions" }, planBtn, chooseBtn, declineBtn),
   );
+
+  // W27: on a row of its own, as secondary as "Choose another": wait for this conversation's quota and carry on in it.
+  if (asking.resume) {
+    const words = formatResume(asking.resume, Date.now(), lang);
+    const resumeBtn = h(doc, "button", {
+      type: "button",
+      class: "rb-btn rb-secondary rb-ask-resume",
+      "data-focus": `ask-resume:${run.id}`,
+      disabled: ctx.busy,
+    }, h(doc, "span", { class: "rb-ask-resume-text" }, words.label), h(doc, "span", { class: "rb-ask-resume-when rb-num" }, words.when));
+    resumeBtn.addEventListener("click", () => {
+      keepExpanded();
+      void ctx.write(RPC_METHODS.runsAnswer, { runId: run.id, choice: { kind: "resume" } });
+    });
+    box.append(resumeBtn);
+  }
 
   if (pickerOpen) {
     const now = Date.now();

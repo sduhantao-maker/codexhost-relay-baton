@@ -281,7 +281,7 @@ describe("W17 the icon call in the RPC layer", () => {
     const getHarnessIcons = vi.fn(() => icons);
     let health = "ok";
     registerRpc({ handle: (method, handler) => { handlers.set(method, handler); } }, {
-      clock, getHealth: () => ({ health, heartbeatAt: 0, lastScanAt: 0, monitoring: false }), getHarnessIcons,
+      clock, getHealth: () => ({ health, heartbeatAt: 0, lastScanAt: 0, monitoring: false }), getHarnessIcons, language: () => "en",
     } as unknown as RpcRuntime);
     expect(RPC.harnessesIcons).toBe("harnesses.icons");
     expect(await handlers.get(RPC.harnessesIcons)!(undefined)).toEqual({ ok: icons });

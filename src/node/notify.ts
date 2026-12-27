@@ -2,6 +2,7 @@ import { spawn } from "node:child_process";
 import type { ChildProcess, SpawnOptions } from "node:child_process";
 import { formatWhen } from "../core/format-when.js";
 import { NOTIFICATION_TIMEOUT_MS } from "../core/limits.js";
+import type { PackageLanguage } from "../core/package.js";
 import type { FailureCause, Notifier, RelayNotification } from "../core/ports.js";
 
 const SCRIPT = `on run argv
@@ -91,6 +92,12 @@ function notificationBody(notification: RelayNotification, chinese: boolean): st
         return chinese ? `群聊成员（${harnessName}）的接力已完成。` : `The relay for group chat member (${harnessName}) is complete.`;
       }
       return chinese ? `${harnessName} 已完成接力。` : `${harnessName} completed the relay.`;
+    case "resumed":
+      return chinese
+        ? `${harnessName} 额度已恢复，已在原对话继续。`
+        : `${harnessName} quota is back. The original conversation is continuing.`;
+    case "resumedDone":
+      return chinese ? `${harnessName} 已在原对话里接着做完。` : `${harnessName} finished in the original conversation.`;
     case "groupRebindFailed":
       return chinese
         ? `没能把群聊成员的座位换给接手的会话（${harnessName}），请查看记录。`
@@ -121,21 +128,19 @@ function notificationBody(notification: RelayNotification, chinese: boolean): st
   }
 }
 
-export function createNotifier({
-  platform = process.platform,
-  spawnProcess = spawn,
-  env = process.env,
-}: {
+export interface NotifierOptions {
+  /** W28 (§15). Read at each notice: it follows the interface. */
+  language(): PackageLanguage;
   platform?: NodeJS.Platform;
   spawnProcess?: (command: string, args: string[], options: SpawnOptions) => ChildProcess;
-  env?: NodeJS.ProcessEnv;
-} = {}): Notifier {
-  const locale = env.LC_ALL || env.LC_MESSAGES || env.LANG || "";
-  const chinese = locale.startsWith("zh");
-  const title = chinese ? "接力棒" : "Relay Baton";
+}
+
+export function createNotifier({ language, platform = process.platform, spawnProcess = spawn }: NotifierOptions): Notifier {
   return {
     notify(notification) {
       if (platform !== "darwin") return;
+      const chinese = language() === "zh";
+      const title = chinese ? "接力棒" : "Relay Baton";
       try {
         const child = spawnProcess("/usr/bin/osascript", ["-e", SCRIPT, "--", title, notificationBody(notification, chinese)], {
           stdio: "ignore",

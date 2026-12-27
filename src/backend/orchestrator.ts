@@ -1,4 +1,4 @@
-import { selectChain } from "../core/chain.js";
+import { isRunningInPlace, isWaitingInPlace, originTurnId, selectChain } from "../core/chain.js";
 import type { DefaultModels } from "../core/chain.js";
 import {
   ANTIGRAVITY_QUOTA_RULE, classify, DEEPSEEK_BALANCE_RULE, DEEPSEEK_HARNESS_ID, isFailureEvidence, isQuotaFailure, SIMULATED_RULE,
@@ -16,7 +16,7 @@ import {
   BATON_READ_INTERVAL_MS, CATALOG_SWEEP_PAGE_SIZE, CONFIRMATION_READ_INTERVAL_MS, CONFIRMATION_TIMEOUT_MS, FAST_FAILURE_WINDOW_MS, GAP_THRESHOLD_MS,
   GROUP_REBIND_RETRY_MS, GROUP_TURN_READ_TIMEOUT_MS, HOST_READ_TIMEOUT_MS, MAX_ACTIVE_OR_HELD_RUNS, MAX_ATTEMPTS_PER_RUN,
   MAX_GROUP_REBIND_TRIES, MAX_HANDLED_ENTRIES,
-  MAX_HISTORY_TURNS_PER_READ, MAX_PENDING_FAILURES, MAX_PERSISTED_CWD_BYTES, MAX_PERSISTED_ID_CHARS, MAX_REPLY_CACHE,
+  MAX_HISTORY_TURNS_PER_READ, MAX_PENDING_FAILURES, MAX_RESUME_FAILURES, RESUME_RETRY_MS, MAX_PERSISTED_CWD_BYTES, MAX_PERSISTED_ID_CHARS, MAX_REPLY_CACHE,
   MAX_PERSISTED_RULE_OR_CODE_CHARS, MAX_PERSISTED_TITLE_CODE_UNITS, MAX_POOLS, MAX_PROGRESS_BYTES, MAX_RECENT_SCAN_PAGES,
   ORIGIN_READ_INTERVAL_MS, PARENT_RECHECK_TIMEOUT_MS, POOL_CLEAR_AFTER_MS, RECOVERY_GRACE_MS, RPC_HANDLER_TIMEOUT_MS,
   THREAD_READ_LOST_AFTER_MS,
@@ -29,11 +29,12 @@ import type { PackageChild, PackageInput, PackageLanguage } from "../core/packag
 import { clearPoolAfterSuccess, clearPoolManually, failurePool, getPool, markPool, ownPoolVersion } from "../core/pools.js";
 import type {
   Clock, DelegateStartResult, FailureObservation, FailureObservationSink, GroupSeat, HandoffChain, HostApi, HostConnection,
-  HostIdentity, HostLogReader, ListedThread, Notifier, RelayNotification, ThreadMessagesView, ThreadMessageTurn, ThreadProgress,
-  ThreadResultView, WorkspaceProbe,
+  HostIdentity, HostLogReader, ListedThread, Notifier, RelayNotification, SendTurnResult, ThreadMessagesView, ThreadMessageTurn,
+  ThreadProgress, ThreadResultView, WorkspaceProbe,
 } from "../core/ports.js";
 import { canDequeue, nextQueuedRun, sameFolder } from "../core/queue.js";
 import { maskSecrets } from "../core/redact.js";
+import { resumeLanguage, resumeMessage } from "../core/resume-message.js";
 import { handledKey, route } from "../core/route.js";
 import type { RunAnswerChoice } from "../core/rpc.js";
 import { displayTitle } from "../core/title.js";
@@ -44,7 +45,7 @@ import { withTimeout, WorkspaceResolver, type WorkspaceResolution } from "./back
 import type { Gap } from "./gap.js";
 import type { WatchedTurn } from "./monitor.js";
 import { appendIncident, claimHandled } from "./persistence.js";
-import { captureProgress, RelayPackages } from "./relay-effects.js";
+import { captureProgress, type Progress, RelayPackages } from "./relay-effects.js";
 import { RpcFailure } from "./rpc.js";
 import { ReadPriority } from "./scheduler.js";
 import type { Scheduler } from "./scheduler.js";
@@ -57,7 +58,7 @@ interface Options {
   workspaceResolver?: WorkspaceResolver;
   hostLog: HostLogReader;
   notifier: Notifier;
-  language: PackageLanguage;
+  language(): PackageLanguage;
   id(): string;
   getState(): PersistedState;
   getSettings(): Settings;
@@ -102,7 +103,9 @@ interface Options {
   onBatonRead?(turn: WatchedTurn, view: ThreadResultView): void;
   onLinksChanged?(): void;
   harnessName?(id: string): string;
-  log?(entry: string | { taskName: string; threadPrefix?: string; oldTurnPrefix?: string; newTurnPrefix?: string }): void;
+  log?(entry: string | {
+    taskName: string; errorCategory?: string; threadPrefix?: string; oldTurnPrefix?: string; newTurnPrefix?: string;
+  }): void;
   guardLog?(entry: GuardLogEntry): void | Promise<void>;
 }
 
@@ -137,12 +140,27 @@ type Scope = {
   /** §6.11. The children of the failed baton were read for this packing; a retry of the same packing does not read again. */
   childrenRead?: true;
 };
-type Progress = NonNullable<PackageInput["progress"]>;
 type Captured = NonNullable<Awaited<ReturnType<RelayPackages["capture"]>>>;
 type CapturedProgress = { threadId: string; turnId: string; items: Progress; fallbackChecked?: boolean };
+/** W27 (§10). What the relay knows of the messages to a conversation that carries on in itself: in memory only. */
+type ResumeMemory = {
+  /** The message that is out, if one is: one at a time, and a read of the origin that overlaps it tells nothing. */
+  sending?: object;
+  /** Counts the times a message went out or was answered, so that a read begun before either is known. */
+  sends: number;
+  /** How many in a row did not go through. */
+  failures: number;
+  /** A message that did not go through is not sent again before this, whatever wakes the run. */
+  notBefore?: number;
+  /** The host generation that the last passed review was made under: the message goes to that host only. */
+  generation?: string;
+  /** Where the turn that the message started stands in the history, to follow it when the host renumbers it. */
+  turn?: { turnId: string; turnNumber: number };
+};
 type Live = {
   scope: Scope;
   reconcileGeneration: number;
+  resume: ResumeMemory;
   originUnreadableAt?: number;
   workspaceUnreadableAt?: number;
   batonUnreadableAt?: number;
@@ -494,7 +512,10 @@ export class Orchestrator implements FailureObservationSink {
             live.poolCounterSeen = state.poolCounter;
             this.#eventTask(run, scope, { type: "poolsChanged" });
           }
-        } else if (now >= (run.retryAt ?? Infinity)) this.#eventTask(run, scope, { type: "retryReached" });
+        } else if (now >= (run.retryAt ?? Infinity) && (!isWaitingInPlace(run) || now >= scope.nextReviewAt)) {
+          // W27: a run that waits in place stays at its time until the review has passed, so it is not reviewed at every tick.
+          this.#eventTask(run, scope, { type: "retryReached" });
+        }
       } else if (run.state === "queued" && now >= Math.max(live.deniedUntil ?? 0, scope.nextReviewAt) && !scope.tasks.has("reviewOrigin")) {
         queued.set(run.id, { reconciled: true, originActiveAt: run.originActiveAt ?? run.createdAt });
       }
@@ -633,6 +654,9 @@ export class Orchestrator implements FailureObservationSink {
           }
         } else this.#task(run, scope, effect.type, () => this.#reviewOrigin(run, scope));
         break;
+      case "sendResume":
+        this.#task(run, scope, "resume", () => this.#sendResume(run, scope));
+        break;
       case "preparePacking":
         this.#eventTask(run, scope, { type: "packingReady", reuseCaptured: effect.reuseCaptured && live.content !== undefined, tag: scope.tag });
         break;
@@ -697,7 +721,7 @@ export class Orchestrator implements FailureObservationSink {
       live.scope = scope;
       return live;
     }
-    const created: Live = { scope, reconcileGeneration: 0 };
+    const created: Live = { scope, reconcileGeneration: 0, resume: { sends: 0, failures: 0 } };
     this.#live.set(run.id, created);
     return created;
   }
@@ -794,13 +818,13 @@ export class Orchestrator implements FailureObservationSink {
           live.originProgress = {
             threadId: capture.threadId,
             turnId: capture.turnId,
-            items: captureProgress(capture.progress, capture.turnId, this.#originLabel()),
+            items: captureProgress(capture.progress, capture.turnId, "origin"),
           };
         } else {
           live.batonProgress = {
             threadId: capture.threadId,
             turnId: capture.turnId,
-            items: captureProgress(capture.progress, capture.turnId, this.#batonLabel()),
+            items: captureProgress(capture.progress, capture.turnId, "previous"),
           };
         }
       }
@@ -990,10 +1014,12 @@ export class Orchestrator implements FailureObservationSink {
     const key = JSON.stringify([evidence.hostGeneration, evidence.threadId, evidence.turnId]);
     let reply = this.#replies.get(key);
     if (reply === undefined) {
-      const baton = observation.source === "baton";
-      const view = await this.#readMessagePageForRouting(evidence.threadId, baton ? { from: 1, to: 1 } : undefined, evidence.hostGeneration);
+      // A successor's failed turn is its first; a conversation that carries on in itself (W27) has many.
+      const first = observation.source === "baton"
+        && !this.opts.getState().runs.some((run) => run.id === observation.runId && isRunningInPlace(run));
+      const view = await this.#readMessagePageForRouting(evidence.threadId, first ? { from: 1, to: 1 } : undefined, evidence.hostGeneration);
       if (!view) return observation;
-      const text = failedTurnReply(view, evidence.turnId, baton);
+      const text = failedTurnReply(view, evidence.turnId, first);
       // Kept in memory only, for the reports that follow of the same failure; a turn with no reply is remembered as none.
       reply = text !== undefined && Buffer.byteLength(text) <= MAX_PROGRESS_BYTES ? text : "";
       if (this.#replies.size >= MAX_REPLY_CACHE) this.#replies.delete(this.#replies.keys().next().value!);
@@ -1177,7 +1203,9 @@ export class Orchestrator implements FailureObservationSink {
       }),
       cwd, ...workspace, chain: selected.chain, maxHops: settings.maxHops,
       batons: [{ threadId, watchedTurnId: turnId, attemptN: null, harnessId, pool: harnessId,
-        startedAt, endedAt: observedAt, outcome: "quota", failureRule: classification.rule }],
+        startedAt, endedAt: observedAt, outcome: "quota", failureRule: classification.rule,
+        // W27: a failure that names a model: the origin waits for that model's pool too, by name (§12.2).
+        ...(classification.modelId !== undefined && { modelId: classification.modelId }) }],
       attempts: [], cycle: 0, usedSteps: [], deadSteps: [], sendRevoked: false, hold: false,
       state: asking ? "asking" : "grace", stateSince: now,
       // W9: there is no deadline setting any more, so a new run never gets a deadlineAt (I23). Runs created
@@ -1236,7 +1264,7 @@ export class Orchestrator implements FailureObservationSink {
         }
       } else {
         const originRun = snapshot.runs.find((run) =>
-          watchesOrigin(run) && run.origin.threadId === evidence.threadId && run.origin.failedTurnId !== evidence.turnId,
+          watchesOrigin(run) && run.origin.threadId === evidence.threadId && originTurnId(run) !== evidence.turnId,
         );
         const anchor = originRun ? this.#live.get(originRun.id)?.originAnchor : undefined;
         if (originRun && anchor) {
@@ -1353,6 +1381,7 @@ export class Orchestrator implements FailureObservationSink {
     const claim = (state: PersistedState, admit: boolean): Change => {
       if (watched && (!this.#current(watched.tag.runId, watched) || this.#live.get(watched.tag.runId)?.scope !== watched)) return { state };
       if (observation.source === "ordinary" && !this.#ordinaryGenerationMatches(evidence.hostGeneration)) return { state };
+      if (observation.source === "ordinary" && this.#carriesOn(state.runs, evidence.threadId)) return { state };
       const routed = this.#routed(extended, routeState(state), workspace, topLevel, routeExtra);
       if (routed.kind === "discard" || routed.kind === "defer" || (routed.kind === "ordinary" && routed.action === "awaitParents")) return { state };
       if (fallbackKey) {
@@ -1474,7 +1503,7 @@ export class Orchestrator implements FailureObservationSink {
   }
 
   #originMatches(run: RelayRun, view: ThreadResultView): boolean {
-    return view.turn?.turnId === run.origin.failedTurnId && this.#originStatusMatches(run, view);
+    return view.turn?.turnId === originTurnId(run) && this.#originStatusMatches(run, view);
   }
 
   #originMessageTurnMatches(run: RelayRun, view: ThreadMessagesView, target: ThreadMessageTurn): boolean {
@@ -1509,7 +1538,7 @@ export class Orchestrator implements FailureObservationSink {
         type: "originTurnReanchored", tag: scope.tag, threadId, oldTurnId, newTurnId,
       });
       const updated = next.plans?.[0]?.run;
-      const reanchored = updated !== undefined && updated.state === current.state && updated.origin.failedTurnId === newTurnId;
+      const reanchored = updated !== undefined && updated.state === current.state && originTurnId(updated) === newTurnId;
       if (!reanchored) return next;
       committed = true;
       const newKey = handledKey(threadId, newTurnId);
@@ -1531,7 +1560,7 @@ export class Orchestrator implements FailureObservationSink {
       });
     }
     const latest = this.#current(runId, scope);
-    return latest?.origin.threadId === threadId && latest.origin.failedTurnId === newTurnId ? latest : undefined;
+    return latest?.origin.threadId === threadId && originTurnId(latest) === newTurnId ? latest : undefined;
   }
 
   async #verifyOrigin(
@@ -1559,7 +1588,7 @@ export class Orchestrator implements FailureObservationSink {
 
     const anchor = live.originAnchor;
     if (
-      read.view.turn?.turnId === current.origin.failedTurnId
+      read.view.turn?.turnId === originTurnId(current)
       || !this.#originStatusMatches(current, read.view)
       || !anchor
     ) {
@@ -1608,10 +1637,10 @@ export class Orchestrator implements FailureObservationSink {
     delete live.originUnreadableAt;
     this.#observed(latest, scope, fixed.gap);
 
-    if (target.turnId === latest.origin.failedTurnId) {
+    if (target.turnId === originTurnId(latest)) {
       return { outcome: "matched", run: latest, read: fixed };
     }
-    const reanchored = await this.#reanchorOrigin(latest.id, scope, latest.origin.threadId, latest.origin.failedTurnId, target.turnId);
+    const reanchored = await this.#reanchorOrigin(latest.id, scope, latest.origin.threadId, originTurnId(latest), target.turnId);
     if (!reanchored || !stillValid(fixed.reconcileGeneration)) return { outcome: "stale" };
     return { outcome: "matched", run: reanchored, read: fixed };
   }
@@ -1619,6 +1648,7 @@ export class Orchestrator implements FailureObservationSink {
   async #watchOrigin(run: RelayRun, scope: Scope): Promise<void> {
     const live = this.#phase(run);
     const startedGeneration = live.reconcileGeneration;
+    const { sends } = live.resume;
     let read: PointRead<ThreadResultView>;
     try {
       read = await this.#readThread(run, scope, run.origin.threadId);
@@ -1627,16 +1657,15 @@ export class Orchestrator implements FailureObservationSink {
       return;
     }
     const current = this.#current(run.id, scope);
-    if (!current || live.reconcileGeneration !== read.reconcileGeneration) return;
+    if (!current || live.reconcileGeneration !== read.reconcileGeneration || this.#overlapsSend(live, sends)) return;
     if (!watchesOrigin(current)) {
       delete live.originUnreadableAt;
       this.#observed(current, scope, read.gap);
       this.tick();
       return;
     }
-    const verified = await this.#verifyOrigin(
-      current, scope, read, (gen) => Boolean(this.#current(run.id, scope)) && live.reconcileGeneration === gen,
-    );
+    const verified = await this.#verifyOrigin(current, scope, read,
+      (gen) => Boolean(this.#current(run.id, scope)) && live.reconcileGeneration === gen && !this.#overlapsSend(live, sends));
     if (verified.outcome === "continued") await this.#event(run.id, scope, { type: "originContinued" });
     else if (verified.outcome === "matched") this.tick();
   }
@@ -1655,8 +1684,9 @@ export class Orchestrator implements FailureObservationSink {
     scope.nextReviewAt = this.opts.clock.now() + ORIGIN_READ_INTERVAL_MS;
     const live = this.#phase(run);
     const startedGeneration = live.reconcileGeneration;
+    const { sends } = live.resume;
     const stillValid = (expectedGen: number) => Boolean(this.#current(run.id, scope))
-      && (!slot || slot.active) && live.reconcileGeneration === expectedGen;
+      && (!slot || slot.active) && live.reconcileGeneration === expectedGen && !this.#overlapsSend(live, sends);
     let read: PointRead<ThreadResultView>;
     try {
       read = await withTimeout(this.opts.clock, HOST_READ_TIMEOUT_MS, this.#readThread(run, scope, run.origin.threadId), this.#timers);
@@ -1701,9 +1731,11 @@ export class Orchestrator implements FailureObservationSink {
       live.originProgress = {
         threadId: activeRun.origin.threadId,
         turnId: activeRun.origin.failedTurnId,
-        items: captureProgress(view.progress, activeRun.origin.failedTurnId, this.#originLabel()),
+        items: captureProgress(view.progress, activeRun.origin.failedTurnId, "origin"),
       };
     }
+    // W27: the message that a passed review leads to goes only to the host that the review was made with.
+    live.resume.generation = connection.host.hostGeneration;
     await this.#event(run.id, scope, { type: "originReviewed", tag: scope.tag, result },
       { generation: connection.host.hostGeneration, reconcileGeneration });
   }
@@ -1790,9 +1822,12 @@ export class Orchestrator implements FailureObservationSink {
         type: "batonTurnReanchored", tag: scope.tag, threadId, oldTurnId, newTurnId,
       });
       committed = next.state !== state;
-      return next;
+      // W27: the old id of a turn that the relay started itself must not be taken for a failure of the conversation later.
+      return committed && isRunningInPlace(current) ? { ...next, state: this.#claim(next.state, handledKey(threadId, oldTurnId)) } : next;
     });
     if (committed) {
+      const turn = this.#live.get(runId)?.resume.turn;
+      if (turn?.turnId === oldTurnId) turn.turnId = newTurnId;
       this.opts.log?.({
         taskName: "batonTurnReanchored",
         threadPrefix: threadId.slice(0, 8),
@@ -1810,6 +1845,7 @@ export class Orchestrator implements FailureObservationSink {
     const baton = current?.batons.at(-1);
     if (!current || !baton) return;
     let turn = { threadId: baton.threadId, turnId: baton.watchedTurnId };
+    const inPlace = isRunningInPlace(current);
     const live = this.#phase(current);
     const startedGeneration = live.reconcileGeneration;
     let read: PointRead<ThreadResultView>;
@@ -1827,24 +1863,27 @@ export class Orchestrator implements FailureObservationSink {
             completedReply = view.result.text;
           } else {
             const fixed = await this.#readPoint(current, scope, turn.threadId,
-              () => this.opts.api.readThreadMessages(turn.threadId, { from: 1, to: 1 }));
+              () => this.opts.api.readThreadMessages(turn.threadId, inPlace ? undefined : { from: 1, to: 1 }));
             if (!this.#current(current.id, scope) || live.reconcileGeneration !== fixed.reconcileGeneration) return;
             read = { ...read, gap: fixed.gap, reconcileGeneration: fixed.reconcileGeneration, connection: fixed.connection };
             completedReply = lastTurnReply(fixed.view, turn.turnId);
           }
         }
       } else {
+        // W27: a conversation that carries on in itself has many turns: the latest ten are read.
         const fixed = await this.#readPoint(current, scope, turn.threadId,
-          () => this.opts.api.readThreadMessages(turn.threadId, { from: 1, to: 1 }));
+          () => this.opts.api.readThreadMessages(turn.threadId, inPlace ? undefined : { from: 1, to: 1 }));
         if (!this.#current(current.id, scope) || live.reconcileGeneration !== fixed.reconcileGeneration) return;
         const matching = fixed.view.turns.find(({ turnId }) => turnId === turn.turnId);
         let watched = matching;
         if (!watched) {
-          // §9.4 (D19): a baton always watches turn 1. If the host renumbered turn 1, reanchor to its current ID.
-          const first = fixed.view.turns.find(({ turnNumber }) => turnNumber === 1);
-          if (!first?.turnId || !validId(first.turnId)) throw new Error("Watched turn unavailable");
-          watched = first;
-          reanchorTo = first.turnId;
+          // §9.4 (D19): a successor's baton always watches turn 1, so a renumbered turn is found there. W27: the turn that a message
+          // started is found at the place where it was seen to stand, and not at all when that was not seen.
+          const place = !inPlace ? 1 : live.resume.turn?.turnId === turn.turnId ? live.resume.turn.turnNumber : undefined;
+          const moved = place === undefined ? undefined : fixed.view.turns.find(({ turnNumber }) => turnNumber === place);
+          if (!moved?.turnId || !validId(moved.turnId)) throw new Error("Watched turn unavailable");
+          watched = moved;
+          reanchorTo = moved.turnId;
         }
         read = {
           view: reanchorTo === undefined ? read.view : fixed.view,
@@ -1906,18 +1945,115 @@ export class Orchestrator implements FailureObservationSink {
           ...(message !== undefined && Buffer.byteLength(message) <= MAX_PROGRESS_BYTES && { message }) },
         progress: view.turn?.turnId === turn.turnId ? view.progress : [],
       };
+      if (inPlace) {
+        // W27: waiting in place again, a renumbered turn is found as the first failure was (D20): by its place, while it is the last.
+        const place = live.resume.turn?.turnId === turn.turnId ? live.resume.turn.turnNumber : undefined;
+        if (place === undefined) delete live.originAnchor;
+        else live.originAnchor = { turnNumber: place, totalTurns: place };
+      }
       await this.#reportFailure(observation, scope);
     } else if (view.turn?.turnId === turn.turnId && view.status === "running" && this.opts.clock.now() > baton.startedAt + POOL_CLEAR_AFTER_MS) {
       await this.#event(current.id, scope, { type: "batonStable", tag: scope.tag });
     } else this.tick();
   }
 
-  #originLabel(): string {
-    return this.opts.language === "zh" ? "原对话" : "Original conversation";
+  /** W27. Whether a message is out, or one went out or was answered since `sends` was counted: a read of the origin made then tells nothing. */
+  #overlapsSend(live: Live, sends: number): boolean {
+    return live.resume.sending !== undefined || live.resume.sends !== sends;
   }
 
-  #batonLabel(): string {
-    return this.opts.language === "zh" ? "上一棒" : "Previous baton";
+  /**
+   * W27 (§6.1). A conversation that carries on in itself has turns of the relay's own. While the message is out, or the turn it started is
+   * watched, what the monitor sees fail there is left to the run's own reads: claimed by another run, the task would be relayed twice. The
+   * monitor reports it again until it is claimed, or the run has moved on.
+   */
+  #carriesOn(runs: readonly RelayRun[], threadId: string): boolean {
+    return runs.some((run) => run.origin.threadId === threadId
+      && (isRunningInPlace(run) || (isWaitingInPlace(run) && this.#live.get(run.id)?.resume.sending !== undefined)));
+  }
+
+  /**
+   * W27 (§6.8, §10). Sends the message that asks the conversation that started the run to carry on, after a review has passed. The gate is
+   * looked at right before the request goes out. Unless the host took it, the run goes on waiting: the next review finds out whether the
+   * host took it all the same, so it is never sent twice.
+   */
+  async #sendResume(run: RelayRun, scope: Scope): Promise<void> {
+    const live = this.#phase(run);
+    const { resume } = live;
+    const origin = run.batons[0];
+    if (resume.sending || !origin) return;
+    // §10: in the conversation's own language. It is read first, so the gate below is still looked at right before the request goes out.
+    const language = await this.#conversationLanguage(run, scope, origin.threadId) ?? this.opts.language();
+    const token = resume.sending = {};
+    let sentAt: number | undefined;
+    const permitSend = (generation: string): boolean => {
+      const now = this.opts.clock.now();
+      if (Math.abs(now - this.#lastTick) > GAP_THRESHOLD_MS) this.noteGap({ from: this.#lastTick, to: now });
+      const current = this.#current(run.id, scope);
+      const settings = this.opts.getSettings();
+      const connection = this.opts.getConnection();
+      if (!current || !isWaitingInPlace(current) || live.gap || sentAt !== undefined || !settings.enabled || current.sendRevoked
+        || this.opts.sendBlocked?.(current) || isConversationExcluded(settings, current.origin.threadId, current.cwdReal)
+        || generation !== resume.generation || connection.health !== "ok" || connection.host.hostGeneration !== generation
+        || now < (resume.notBefore ?? 0) || now >= (current.deadlineAt ?? Infinity)) return false;
+      sentAt = now;
+      resume.sends += 1;
+      return true;
+    };
+    let response: SendTurnResult;
+    try {
+      response = await this.opts.scheduler.start(() => this.#current(run.id, scope)
+        ? this.opts.api.sendTurn(origin.threadId, resumeMessage(language), permitSend) : { outcome: "notSent" as const });
+    } catch {
+      response = sentAt === undefined ? { outcome: "notSent" } : { outcome: "failed", errorCode: "REQUEST_FAILED" };
+    }
+    resume.sends += 1;
+    if (response.outcome === "notSent" || sentAt === undefined || !this.#current(run.id, scope)) {
+      delete resume.sending;
+      return;
+    }
+    let event: MachineEvent;
+    if (response.outcome === "accepted") {
+      resume.failures = 0;
+      delete resume.notBefore;
+      event = { type: "resumeAccepted", tag: scope.tag, turnId: response.turnId, sentAt };
+    } else {
+      resume.failures += 1;
+      resume.notBefore = this.opts.clock.now() + RESUME_RETRY_MS;
+      const errorCategory = response.outcome === "busy" ? "THREAD_BUSY" : safeErrorCode(response.errorCode);
+      // Task name and kind of failure only: no id, no message.
+      this.opts.log?.({ taskName: "resumeSendFailed", ...(errorCategory && { errorCategory }) });
+      event = { type: resume.failures >= MAX_RESUME_FAILURES ? "resumeGaveUp" : "resumeRetry", tag: scope.tag };
+    }
+    // The message stays out until the answer is on file: until then, nothing else reads the turn that it started.
+    this.#task(run, scope, "resumeResponse", async () => {
+      await this.#event(run.id, scope, event);
+      if (resume.sending === token) delete resume.sending;
+      if (event.type === "resumeAccepted") await this.#readResumedTurn(run.id, event.turnId);
+    }, true);
+  }
+
+  /** W27 (§10). The language of what the user wrote in the latest turns of the conversation, if a read tells. Used once, kept nowhere. */
+  async #conversationLanguage(run: RelayRun, scope: Scope, threadId: string): Promise<PackageLanguage | undefined> {
+    try {
+      const { view } = await withTimeout(this.opts.clock, HOST_READ_TIMEOUT_MS,
+        this.#readPoint(run, scope, threadId, () => this.opts.api.readThreadMessages(threadId)), this.#timers);
+      return resumeLanguage(view.turns.flatMap(({ messages }) => messages.flatMap(({ role, text }) => role === "user" ? [text] : [])));
+    } catch {
+      return undefined;
+    }
+  }
+
+  /** W27 (§9.4). Where the turn that the message started stands in the history, read once, right after it was taken. */
+  async #readResumedTurn(runId: string, turnId: string): Promise<void> {
+    const run = this.opts.getState().runs.find(({ id }) => id === runId);
+    const live = this.#live.get(runId);
+    if (!run || !live || !isRunningInPlace(run)) return;
+    const { threadId } = run.batons[0]!;
+    const read = await this.#readPoint(run, live.scope, threadId, () => this.opts.api.readThreadMessages(threadId)).catch(() => undefined);
+    const turn = read?.view.turns.find((item) => item.turnId === turnId);
+    // Without it, a renumbered turn reads as lost; nothing else depends on it.
+    if (turn) live.resume.turn = { turnId, turnNumber: turn.turnNumber };
   }
 
   async #capturePriorBaton(run: RelayRun, scope: Scope, threadId: string, turnId: string): Promise<void> {
@@ -1930,7 +2066,7 @@ export class Orchestrator implements FailureObservationSink {
         if (!this.#current(run.id, scope)) return;
         live.originProgress = {
           threadId, turnId,
-          items: captureProgress(view.progress, turnId, this.#originLabel()),
+          items: captureProgress(view.progress, turnId, "origin"),
         };
       } catch { /* Missing progress is reported by the package builder. */ }
       return;
@@ -1942,7 +2078,7 @@ export class Orchestrator implements FailureObservationSink {
       try {
         const { view } = await this.#readThread(run, scope, threadId);
         if (!this.#current(run.id, scope)) return;
-        items = captureProgress(view.progress, turnId, this.#batonLabel());
+        items = captureProgress(view.progress, turnId, "previous");
         live.batonProgress = { threadId, turnId, items };
       } catch {
         items = [];
@@ -1951,7 +2087,7 @@ export class Orchestrator implements FailureObservationSink {
     // §8: When the predecessor has no live progress, fall back to its failed turn's final message.
     if (items.length === 0 && !live.batonProgress?.fallbackChecked) {
       const fallback = await this.#packages.captureFailedTurnFallback(
-        threadId, turnId, this.#batonLabel(), () => Boolean(this.#current(run.id, scope)),
+        threadId, turnId, "previous", () => Boolean(this.#current(run.id, scope)),
       );
       if (!this.#current(run.id, scope)) return;
       live.batonProgress = { threadId, turnId, items: fallback, fallbackChecked: true };
@@ -2332,7 +2468,7 @@ export class Orchestrator implements FailureObservationSink {
     const { group } = run;
     const baton = run.batons.at(-1);
     if (!group || !baton) return;
-    const text = groupNoticeText(this.opts.language, {
+    const text = groupNoticeText(this.opts.language(), {
       name: group.displayName, agent: this.#harnessName(baton.harnessId), ...(baton.modelId !== undefined && { model: baton.modelId }),
     });
     this.#background("relayGroupNotice", async () => {

@@ -30,7 +30,7 @@ interface LinkOptions {
   writeRevision(revision: string): Promise<void>;
   /** W26 (§11.2, §16). Persists the latest snapshot whenever ThreadLinks's revision changes. */
   writeSnapshot?(snapshot: RelayThreadLinksV1): Promise<void>;
-  language?: PackageLanguage;
+  language?: () => PackageLanguage;
   log: BackendLog;
   /**
    * §11.6. Told when the set of present or withdrawn links may have changed (`pass` false), and at the end of every

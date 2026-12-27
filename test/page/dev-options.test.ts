@@ -68,7 +68,8 @@ it("is collapsed at the bottom of Settings by default, does not persist expansio
   expect(ui.details().open).toBe(false);
   ui.summary().click();
   expect(ui.details().open).toBe(true);
-  expect(ui.invoke).not.toHaveBeenCalled();
+  // W28: the locale changes above are reported; nothing else is called.
+  expect(ui.invoke.mock.calls.filter(([method]) => method !== RPC_METHODS.uiLanguage)).toEqual([]);
 
   const persistedSnapshot = ui.backend.snapshot;
   ui.close();

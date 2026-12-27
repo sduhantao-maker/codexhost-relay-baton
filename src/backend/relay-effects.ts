@@ -10,18 +10,25 @@ import { relayTitle } from "../core/title.js";
 import { ReadPriority } from "./scheduler.js";
 import type { Scheduler } from "./scheduler.js";
 
-type Content = Pick<PackageInput, "originalTask" | "latestRequest" | "conclusions" | "progress" | "workspace" | "missing">;
-type Progress = NonNullable<PackageInput["progress"]>;
+/** Whose progress a piece is: the conversation's that started the run, or the baton's before this one. */
+export type ProgressSource = "origin" | "previous";
+export type Progress = readonly { source: ProgressSource; text: string }[];
+type Content = Pick<PackageInput, "originalTask" | "latestRequest" | "conclusions" | "workspace" | "missing"> & { progress?: Progress };
 type Missing = NonNullable<PackageInput["missing"]>[number]["section"];
 
+/** W28 (§8). The headings over the progress. They are chosen when a package is written, in the language of that moment. */
+const PROGRESS_HEADINGS: Record<ProgressSource, [zh: string, en: string]> = {
+  origin: ["原对话", "Original conversation"], previous: ["上一棒", "Previous baton"],
+};
+
 /** Capture the newest matching progress and hold at most one budget across its sources. */
-export function captureProgress(items: readonly ThreadProgress[], turnId: string, source: string, earlier: Progress = []): Progress {
+export function captureProgress(items: readonly ThreadProgress[], turnId: string, source: ProgressSource, earlier: Progress = []): Progress {
   const chunks = items.filter((item) => item.turnId === turnId && item.text).reverse();
   return boundProgress([...chunks.map(({ text }) => ({ text, source })), ...earlier]);
 }
 
 export function boundProgress(items: Progress): Progress {
-  const captured: { text: string; source: string }[] = [];
+  const captured: { text: string; source: ProgressSource }[] = [];
   let remaining = MAX_PROGRESS_BYTES;
   for (const item of items) {
     const clean = maskSecrets(item.text);
@@ -73,7 +80,7 @@ export function extractFailedTurnFallback(turns: readonly ThreadMessageTurn[], f
 
 export class RelayPackages {
   constructor(private readonly deps: {
-    api: HostApi; scheduler: Scheduler; workspace: WorkspaceProbe; language: PackageLanguage;
+    api: HostApi; scheduler: Scheduler; workspace: WorkspaceProbe; language(): PackageLanguage;
     /**
      * §6.11. The direct children of these conversations from the relation table, newest first, merged and without the
      * threads in `except`; no request is made. Absent in tests that do not cover it.
@@ -84,7 +91,7 @@ export class RelayPackages {
   async captureFailedTurnFallback(
     threadId: string,
     failedTurnId: string,
-    source: string,
+    source: ProgressSource,
     current: () => boolean,
   ): Promise<Progress> {
     const { api, scheduler } = this.deps;
@@ -176,7 +183,7 @@ export class RelayPackages {
     if (!current()) return;
     let originProgress = progressInput.origin;
     if (!originProgress.length && fallback) {
-      originProgress = captureProgress([fallback], fallback.turnId, this.deps.language === "zh" ? "原对话" : "Original conversation");
+      originProgress = captureProgress([fallback], fallback.turnId, "origin");
     }
     const progress = boundProgress([...(progressInput.baton ?? []), ...originProgress]);
     if (!snapshot) missing.add("workspace");
@@ -199,13 +206,13 @@ export class RelayPackages {
   async dryRun(threadId: string, current: () => boolean): Promise<{ text: string; bytes: number; missing: string[] }> {
     const view = await this.deps.scheduler.read(ReadPriority.Relay, () => current() ? this.deps.api.readThreadResult(threadId) : undefined);
     if (!current() || !view || view.threadId !== threadId) throw new Error("Dry run unavailable");
-    const progress = captureProgress(view.progress, view.turn?.turnId ?? "", this.deps.language === "zh" ? "原对话" : "Original conversation");
+    const progress = captureProgress(view.progress, view.turn?.turnId ?? "", "origin");
     const failedTurnId = view.turn?.status === "failed" ? view.turn.turnId : undefined;
     const content = await this.capture(threadId, view.cwd, { origin: progress }, current, failedTurnId);
     if (!content) throw new Error("Dry run unavailable");
     // A dry run has no run and no batons: it lists only the children of the conversation being tried.
     const children = this.deps.childrenOf?.([threadId]) ?? [];
-    const result = buildPackage({ ...content, language: this.deps.language, originThreadId: threadId, baton: 1, children });
+    const result = buildPackage({ ...this.#worded(content), originThreadId: threadId, baton: 1, children });
     if (!result.ok) throw new Error(result.reason);
     return { text: result.text, bytes: result.bytes, missing: content.missing?.map(({ section }) => section) ?? [] };
   }
@@ -223,14 +230,14 @@ export class RelayPackages {
       ...(roleSlug !== undefined && { roleSlug }),
       ...(selected.modelId !== undefined && { model: { id: selected.modelId } }),
       ...(selected.thinkingOptionId !== undefined && { thinkingOptionId: selected.thinkingOptionId }),
-      cwd: run.cwd, task, taskName: relayTitle(this.deps.language, run.batons.length, run.origin.title), requestId,
+      cwd: run.cwd, task, taskName: relayTitle(this.deps.language(), run.batons.length, run.origin.title), requestId,
       refs: [`codex://threads/${encodeURIComponent(maskSecrets(run.origin.threadId).toWellFormed())}`],
     };
   }
 
   #render(run: RelayRun, content: Content) {
     return buildPackage({
-      ...content, language: this.deps.language, originThreadId: run.origin.threadId,
+      ...this.#worded(content), originThreadId: run.origin.threadId,
       // D18: the group's rules only when the turn that failed was the group's; otherwise the baton gets the usual rules and
       // carries on with the task, and the host sends the group's messages as later turns.
       ...(run.group !== undefined && groupDelivered(run) && {
@@ -240,6 +247,17 @@ export class RelayPackages {
       failedAttempts: run.attempts.filter(({ outcome }) => outcome === "rejected" || outcome === "unclear"),
       children: this.#children(run),
     });
+  }
+
+  /** What was read, with its language and its headings as they are now (W28). */
+  #worded(content: Content): Omit<Content, "progress"> & Pick<PackageInput, "language" | "progress"> {
+    const language = this.deps.language();
+    const { progress, ...rest } = content;
+    const at = language === "zh" ? 0 : 1;
+    return {
+      ...rest, language,
+      ...(progress && { progress: progress.map(({ source, text }) => ({ source: PROGRESS_HEADINGS[source][at], text })) }),
+    };
   }
 
   /**

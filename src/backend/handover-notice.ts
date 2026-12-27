@@ -8,7 +8,7 @@ import type { BackendLog } from "./background.js";
 
 interface Options {
   api: Pick<HostApi, "sendMailbox">;
-  language: PackageLanguage;
+  language(): PackageLanguage;
   operational(): boolean;
   /** Whether the conversation has child conversations right now, from the relation table (§6.11). */
   hasChildren(threadId: string): boolean;
@@ -38,7 +38,7 @@ export class HandoverNotice {
       if (groupDelivered(run)) continue;
       for (let index = Math.max(1, before.batons.length); index < run.batons.length; index++) {
         const from = run.batons[index - 1]!.threadId;
-        const message = handoverMessage(run.batons[index]!.threadId, this.options.language);
+        const message = handoverMessage(run.batons[index]!.threadId, this.options.language());
         if (!message || !this.options.hasChildren(from)) continue;
         // The baton is already committed: a failure here is logged and never retried.
         const send = guard("handoverMailboxFailed", async () => {

@@ -2,19 +2,20 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { expect } from "vitest";
-import { activate } from "../../src/backend/index.js";
+import { activate, type BackendOptions } from "../../src/backend/index.js";
 import type { ThreadRoles } from "../../src/backend/thread-roles.js";
 import type { Chain, PersistedState, RelayRun, Settings } from "../../src/core/model.js";
 import type {
   Clock, DelegateStartRequest, DelegateStartResult, FailureObservation, GroupRebindRequest, GroupRebindResult, GroupSeat,
   HandoffChain, HarnessBalance, HostApi, HostConnection, HostLogFailure,
-  ListedThread, RelayNotification, StateStore, ThreadListQuery, ThreadMessagesView, ThreadResultView, ThreadStatus, ThreadWatchState,
-  WorkspaceProbe,
+  ListedThread, RelayNotification, SendTurnResult, StateStore, ThreadListQuery, ThreadMessagesView, ThreadResultView, ThreadStatus,
+  ThreadWatchState, WorkspaceProbe,
 } from "../../src/core/ports.js";
 import type { RpcMethod, RpcParams, RpcReturns, RpcSuccess } from "../../src/core/rpc.js";
 import type { BackendContext, HostActivity } from "../../src/host/types.js";
 import { createLinksStore, type LinksStore } from "../../src/node/links-store.js";
 import { createStore } from "../../src/node/store.js";
+import { createUiLanguageStore, type UiLanguageStore } from "../../src/node/ui-language-store.js";
 
 export const NOW = Date.UTC(2026, 0, 1);
 export const QUOTA = "You've hit your usage limit.";
@@ -106,6 +107,8 @@ interface Thread {
   task: string;
   reply?: string;
   hasFirstTurn: boolean;
+  /** W27: the turns before the one in `view`, oldest first. Only a conversation that has been sent a message has any. */
+  earlier?: Omit<ThreadMessagesView["turns"][number], "turnNumber">[];
 }
 
 export class FakeHost implements HostApi {
@@ -286,26 +289,72 @@ export class FakeHost implements HostApi {
     return this.onResult ? this.onResult(id) : this.result(id);
   }
 
-  messages(id: string): ThreadMessagesView {
-    const result = this.result(id);
-    const thread = this.threads.get(id)!;
-    const count = thread.hasFirstTurn ? 1 : 0;
-    const turnMessages: ThreadMessagesView["turns"][number]["messages"] = [
+  #turnMessages(thread: Thread): ThreadMessagesView["turns"][number]["messages"] {
+    return [
       { id: "fixture-message", role: "user", text: thread.task },
       ...(thread.reply === undefined ? [] : [{ id: "fixture-reply", role: "agent" as const, phase: "final" as const, text: thread.reply }]),
     ];
-    return {
-      ...result, totalTurns: count, from: count || null, to: count || null,
-      turns: count ? [{
-        turnId: result.turn!.turnId, turnNumber: 1, status: result.turn!.status,
-        messages: turnMessages,
-      }] : [],
-    };
+  }
+
+  messages(id: string, range?: { from?: number; to?: number }): ThreadMessagesView {
+    const result = this.result(id);
+    const thread = this.threads.get(id)!;
+    const current = thread.hasFirstTurn
+      ? [{ turnId: result.turn!.turnId, status: result.turn!.status, messages: this.#turnMessages(thread) }] : [];
+    const all = [...(thread.earlier ?? []), ...current].map((turn, index) => ({ ...turn, turnNumber: index + 1 }));
+    // As the host does: without a range, the latest ten turns. A range only matters once there is more than one turn.
+    const turns = thread.earlier === undefined ? all
+      : range === undefined ? all.slice(-10)
+        : all.filter(({ turnNumber }) => turnNumber >= (range.from ?? 1) && turnNumber <= (range.to ?? all.length));
+    return { ...result, totalTurns: all.length, from: turns[0]?.turnNumber ?? null, to: turns.at(-1)?.turnNumber ?? null, turns };
   }
 
   async readThreadMessages(id: string, range?: { from?: number; to?: number }) {
     this.messageReads.push(id);
-    return this.onMessages ? this.onMessages(id, range) : this.messages(id);
+    return this.onMessages ? this.onMessages(id, range) : this.messages(id, range);
+  }
+
+  /** W27: every message sent to a conversation that reached the host, in order, with the virtual time it came. */
+  sends: { threadId: string; message: string; at: number }[] = [];
+  /** Run before the host takes a message, after the backend's send gate: a test makes something change here. */
+  beforeSendPermit: () => void | Promise<void> = () => {};
+  /** What the host does with a message. The default behaves like the real host: busy while a turn runs, else a new turn. */
+  onSend: (threadId: string, message: string) => SendTurnResult | Promise<SendTurnResult> = (threadId, message) => this.applySend(threadId, message);
+
+  /** A new turn in a conversation, as a message to it starts one. The turn before it stays in the history. */
+  startTurn(id: string, text: string, turnId?: string): string {
+    const thread = this.threads.get(id)!;
+    const current = thread.view.turn!;
+    thread.earlier = [...(thread.earlier ?? []), { turnId: current.turnId, status: current.status, messages: this.#turnMessages(thread) }];
+    const next = turnId ?? `turn-${id}-${thread.earlier.length + 1}`;
+    thread.task = text;
+    delete thread.reply;
+    thread.updatedAt = this.clock.now();
+    thread.view = {
+      ...thread.view, status: "running", turn: { turnId: next, status: "running" }, result: { availability: "pending" }, progress: [],
+    };
+    return next;
+  }
+
+  /** W27: the host gives the current turn another id, as it does for external agents when it writes their history. */
+  renumberTurn(id: string, turnId: string): void {
+    const thread = this.threads.get(id)!;
+    thread.updatedAt = this.clock.now();
+    thread.view = { ...thread.view, turn: { turnId, status: thread.view.turn!.status } };
+  }
+
+  applySend(id: string, message: string): SendTurnResult {
+    const thread = this.threads.get(id);
+    if (!thread) return { outcome: "failed", errorCode: "THREAD_NOT_FOUND" };
+    if (thread.view.status === "running") return { outcome: "busy" };
+    return { outcome: "accepted", turnId: this.startTurn(id, message) };
+  }
+
+  async sendTurn(threadId: string, message: string, permitSend: (generation: string) => boolean) {
+    await this.beforeSendPermit();
+    if (!permitSend(this.generation)) return { outcome: "notSent" as const };
+    this.sends.push({ threadId, message, at: this.clock.now() });
+    return this.onSend(threadId, message);
   }
 
   accept(request: DelegateStartRequest, id = `successor-${this.requests.length}`): DelegateStartResult {
@@ -566,6 +615,10 @@ interface FixtureOptions {
   registerGuards?: boolean;
   /** W21 (D26): the backend's memory of conversations' own roles; a test passes one that forgets everything, or one that records. */
   threadRoles?: ThreadRoles;
+  /** W28: no language is fixed by the test, so the backend goes by what the interface reported and by the environment. */
+  followUi?: boolean;
+  /** W28: the backend's own notifier, with this in place of the process spawner. `notices` then stays empty. */
+  notificationSpawn?: NonNullable<NonNullable<BackendOptions["notifications"]>["spawnProcess"]>;
 }
 
 export async function fixture(options: FixtureOptions = {}) {
@@ -596,6 +649,11 @@ export async function fixture(options: FixtureOptions = {}) {
   const linksStore: LinksStore = {
     readLinks: () => clock.trackDisk(diskLinks.readLinks()),
     writeLinks: (snapshot) => clock.trackDisk(diskLinks.writeLinks(snapshot)),
+  };
+  const diskLanguage = createUiLanguageStore(dataDir);
+  const uiLanguageStore: UiLanguageStore = {
+    read: () => clock.trackDisk(diskLanguage.read()),
+    write: (language) => clock.trackDisk(diskLanguage.write(language)),
   };
   let memory: PersistedState = {
     version: 1, revision: 0, chains: [{ ...fixtureChain, steps: [] }], runs: [], pools: {}, poolCounter: 0, handled: {}, incidents: [],
@@ -641,8 +699,8 @@ export async function fixture(options: FixtureOptions = {}) {
     active?.stop();
     handlers.clear();
     active = activate(ctx, {
-      clock, api: host, store, linksStore, workspace, homeDir, registerGuards: options.registerGuards ?? false,
-      language: options.language ?? "en",
+      clock, api: host, store, linksStore, uiLanguageStore, workspace, homeDir, registerGuards: options.registerGuards ?? false,
+      ...(options.followUi ? {} : { language: options.language ?? "en" }),
       ...(options.threadRoles === undefined ? {} : { threadRoles: options.threadRoles }),
       hostLog: {
         async findFailure(query) {
@@ -651,7 +709,9 @@ export async function fixture(options: FixtureOptions = {}) {
           return entry === undefined ? { status: "ok" } : { status: "ok", entry };
         },
       },
-      notifier: { notify(event) { notices.push(structuredClone(event)); } },
+      ...(options.notificationSpawn === undefined
+        ? { notifier: { notify(event: RelayNotification) { notices.push(structuredClone(event)); } } }
+        : { notifications: { platform: "darwin" as const, spawnProcess: options.notificationSpawn } }),
       keepAwake: { acquire() { wake.push("acquire"); }, release() { wake.push("release"); } },
     });
     return active;

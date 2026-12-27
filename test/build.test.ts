@@ -69,7 +69,7 @@ it("declares a manifest matching the host v2 schema, with the fields the market 
   expect(manifest).toEqual({
     manifestVersion: 2,
     id: "relay-baton",
-    version: "0.3.2",
+    version: "0.4.0",
     name: { en: "Relay Baton", "zh-CN": "接力棒" },
     author: "sduhantao-maker",
     repository: "https://github.com/sduhantao-maker/codexhost-relay-baton",
@@ -77,7 +77,7 @@ it("declares a manifest matching the host v2 schema, with the fields the market 
     icon: "assets/icon.png",
     screenshots: [
       "assets/screenshots/chains-zh-dark.png",
-      "assets/screenshots/ask-custom-en-light.png",
+      "assets/screenshots/ask-en-light.png",
       "assets/screenshots/records-zh-light.png",
       "assets/screenshots/settings-en-dark.png",
     ],
@@ -110,7 +110,7 @@ it("packages the manifest, the four entries, the icon and the screenshots, and n
   const entries = readZip(await readFile(zipPath()));
   expect([...entries.keys()]).toEqual([
     "assets/icon.png",
-    "assets/screenshots/ask-custom-en-light.png",
+    "assets/screenshots/ask-en-light.png",
     "assets/screenshots/chains-zh-dark.png",
     "assets/screenshots/records-zh-light.png",
     "assets/screenshots/settings-en-dark.png",

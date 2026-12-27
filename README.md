@@ -61,7 +61,11 @@ A chain is an ordered list of steps. A step is an agent, a model, a thinking lev
 
 Off by default. When on, Relay Baton asks before every relay, the first handoff included, and also for child conversations and group chat members: **Confirm plan**, **Choose another** or **Don't relay**. The question appears in a card at the top right of the CodexHost window and in the Records tab. It waits until you answer. A system notification tells you when it starts waiting and reminds you every 10 minutes.
 
-![The confirmation card with Custom… open: an agent, a model and a thinking level. English interface, light theme.](assets/screenshots/ask-custom-en-light.png)
+![The confirmation card with Choose another open: confirm the plan, choose another step, don't relay, or continue here once quota is back. English interface, light theme.](assets/screenshots/ask-en-light.png)
+
+**Continue here once quota is back** is a fourth answer, on a row of its own. Relay Baton opens no new session. It waits until the quota of this conversation's agent is back (the card shows about when, or **now**), checks that nobody has continued the conversation since, and sends it one message asking it to carry on where it stopped, in Chinese or English after what you write in that conversation. If it runs out again, it waits again without asking, up to 24 rounds. The message says that it was sent automatically and is not your approval of anything, so the agent still asks you what it would have asked.
+
+It is offered only when the conversation that ran out is the one you are answering about: not for a new session that had taken over and ran out too, not for a turn that a group chat delivered, and not when the quota does not come back by itself (a billing limit, a used-up DeepSeek balance).
 
 **Choose another** lists every enabled step of the chain. A step whose quota pool is exhausted, or whose start was refused earlier, can still be chosen. It carries a note, for example the time its quota comes back. **Custom…** opens three boxes: an agent, one of its models and one of its thinking levels. A choice made with Custom… is used once.
 
@@ -74,6 +78,7 @@ The Records tab lists every relay, and the failures that Relay Baton noticed but
 - You can cancel a relay that has not started its next session yet: in the grace period, while it packs, while it queues or while it waits for quota to recover.
 - When the result of a start is unclear, Relay Baton stops, keeps the folder held and shows **Needs review**. It never resends a start on its own. Check the folder and the session list, then choose **Checked, release**.
 - A relay of a group chat member has a people icon, and its timeline shows when the new session took the seat.
+- A relay that continues in the original conversation says so: **Waiting for quota, then continues in place**, with the time and a cancel button, or **Continuing in place**.
 
 ![The Records tab with four relays and their timelines. Chinese interface, light theme.](assets/screenshots/records-zh-light.png)
 
@@ -105,7 +110,9 @@ Relay Baton collects nothing and uploads nothing. It has no server of its own.
 - On macOS it sends system notifications by running `osascript` with a fixed script. A notice carries no conversation title and no conversation text.
 - It runs read-only `git` commands in your working folder to put the branch, the state and the changes into the context pack.
 - On macOS it runs `caffeinate -i` to keep the computer awake while it watches or relays.
+- If you choose **Continue here once quota is back**, it sends that conversation one fixed message through CodexHost. The message holds nothing from any conversation. Just before sending, it reads what you wrote in the latest turns of that conversation, only to choose between Chinese and English. It keeps none of it and sends none of it anywhere.
 - Settings, state and a short log stay on your computer, in the plugin's data folder and in CodexHost's own plugin settings. Unsaved chain drafts stay in the page's local storage. The log holds no titles and no conversation text.
+- It remembers the language of the interface, Chinese or English, in `ui-language.json` in the plugin's data folder on your computer, and writes its notifications, context packs and other text in it.
 - When a relay starts, the context pack goes to the next agent through CodexHost, and that agent sends it to its own model provider. Common credential patterns are masked first, and unusual ones can stay. The new session can also read the whole original conversation, and that read is not masked.
 
 ### Where it starts programs
@@ -124,6 +131,7 @@ The build and the tests start Node and `git`, and the screenshot script starts C
 
 - It does not catch every failure. It samples running conversations, so a turn that fails within seconds can be missed.
 - It works only while CodexHost is running, the plugin is enabled and the computer is awake. Closing the window does not matter. **Prevent sleep** stops idle sleep only, so a closed lid or a manual sleep still interrupts it.
+- **Continue here once quota is back** needs **Ask before relaying** on, because it is an answer to its question. It works only for the conversation that ran out itself: a session that had taken over and ran out too is not continued in place, and neither is a turn that a group chat delivered.
 - When a start request has an unclear result, it stops and asks you to check. It never resends on its own. The new session may or may not have started.
 - It cannot keep you or other sessions out of the working folder, and it cannot see background commands that the old session left running. The context pack asks the new session to check for them.
 - New sessions do not stop to ask for approval. Codex, DeepSeek Harness and WorkBuddy run with full access, Claude Code in auto mode, Antigravity with permission checks skipped, and pi by its own settings. CodexHost's public interface cannot set a permission mode.
@@ -131,7 +139,7 @@ The build and the tests start Node and `git`, and the screenshot script starts C
 - When every step that is left is blocked by a quota pool that does not recover by itself (a used-up DeepSeek balance, a Claude Code billing limit), the relay stops and asks for you. It does not wait for the top-up.
 - Used on macOS. On other systems, system notifications and sleep prevention are unavailable, and the rest has not been tried.
 - Only the default data folder, `~/.codexhost`, is supported.
-- Automated tests cover these cases, but they have not happened on a real host yet: a DeepSeek balance that really runs out, a single Claude model that is really rate limited, a relay that really starts after you pick Custom…, and a group seat that really carries its role to the new session.
+- Automated tests cover these cases, but they have not happened on a real host yet: a conversation that carries on after a real quota reset (tried there with simulated failures), a DeepSeek balance that really runs out, a single Claude model that is really rate limited, a relay that really starts after you pick Custom…, and a group seat that really carries its role to the new session.
 
 ## Build from source
 

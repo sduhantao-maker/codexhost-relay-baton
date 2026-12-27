@@ -67,6 +67,12 @@ export const CHILD_WATCH_TIMEOUT_MS = 24 * 60 * MINUTE_MS;
 /** §6.12. A seat swap that got no answer is tried again after this long, and at most this many times. */
 export const GROUP_REBIND_RETRY_MS = 30 * SECOND_MS;
 export const MAX_GROUP_REBIND_TRIES = 3;
+/**
+ * W27 (§6.4). A message that asks a conversation to carry on and did not go through is tried again after this long (the origin is
+ * reviewed first), and at most this many times in a row.
+ */
+export const RESUME_RETRY_MS = 60 * SECOND_MS;
+export const MAX_RESUME_FAILURES = 10;
 export const CONFIRMATION_TIMEOUT_MS = 10 * MINUTE_MS;
 export const THREAD_READ_LOST_AFTER_MS = 10 * MINUTE_MS;
 export const FAST_FAILURE_WINDOW_MS = 120 * SECOND_MS;
@@ -154,6 +160,8 @@ export const MAX_HANDOFF_BACKFILLS_PER_PASS = 16;
 export const LINKS_REVISION_RETRY_MS = 30 * SECOND_MS;
 /** W26 (§11.2, §16). Maximum UTF-8 byte size of the persisted links.json snapshot. */
 export const MAX_LINKS_BYTES = MIB;
+/** W28 (§16). Maximum size of ui-language.json; a larger file is not read. */
+export const MAX_UI_LANGUAGE_BYTES = KIB;
 /** W26 (§11.3). Retry delays before an activation has read its first valid link snapshot. */
 export const LINKS_INITIAL_RETRY_BACKOFF_MS = [
   1 * SECOND_MS,

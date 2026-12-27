@@ -10,7 +10,7 @@ import { ReadPriority, type Scheduler } from "./scheduler.js";
 interface Options {
   api: HostApi;
   scheduler: Scheduler;
-  language: PackageLanguage;
+  language(): PackageLanguage;
   operational(): boolean;
   absentFromSweeps(parentId: string): boolean;
   log: BackendLog;
@@ -39,7 +39,7 @@ export class ParentRelay {
       const started = !before && (run.state === "grace" || run.state === "asking");
       const ended = isTerminal(run.state) && (!before || !isTerminal(before.state));
       if (!parentId || (!started && !ended)) continue;
-      const message = parentMessage(run, this.options.language);
+      const message = parentMessage(run, this.options.language());
       if (!message) continue;
       const send = guard("parentMailboxFailed", async () => {
         if (!this.options.operational() || await this.isMissing(parentId) || !this.options.operational()) return;

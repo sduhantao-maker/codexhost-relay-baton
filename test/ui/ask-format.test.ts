@@ -101,6 +101,20 @@ describe("W22 part B: the words for a model that is rate limited", () => {
     expect(formatQuotaSource(harnesses, failedRun(), "en", pools(at(14, 19)), NOW)).toBe("Claude Code · claude-sonnet-5-5 rate limited, resets ~14:19");
   });
 
+  it("writes a model once: the one the limit names is the baton's own", () => {
+    const own = failedRun({ modelId: "claude-sonnet-5-5" });
+    expect(formatQuotaSource(harnesses, own, "zh", pools(at(14, 19)), NOW)).toBe("Claude Code · claude-sonnet-5-5 限流，约 14:19 恢复");
+    expect(formatQuotaSource(harnesses, own, "en", pools(at(14, 19)), NOW)).toBe("Claude Code · claude-sonnet-5-5 rate limited, resets ~14:19");
+    // Also when the catalog gives the model another name: the limit's words carry it.
+    const named = [{ ...harnesses[0]!, models: [{ id: "claude-sonnet-5-5", label: "Sonnet 5.5", thinking: [] }] }];
+    expect(formatQuotaSource(named, own, "zh", pools(at(14, 19)), NOW)).toBe("Claude Code · claude-sonnet-5-5 限流，约 14:19 恢复");
+    // Without a limit on show, the model is written with the agent as before.
+    expect(formatQuotaSource(named, own, "zh", {}, NOW)).toBe("Claude Code · Sonnet 5.5 · 请求太频繁");
+    // Another model than the baton's is not the same one twice.
+    expect(formatQuotaSource(harnesses, failedRun({ modelId: "claude-opus-5-5" }), "zh", pools(at(14, 19)), NOW))
+      .toBe("Claude Code · claude-opus-5-5 · claude-sonnet-5-5 限流，约 14:19 恢复");
+  });
+
   it("writes the rule's own words when no pool was marked by this failure, or the time has come", () => {
     // The mark is older than the failure (another failure marked it, or this one did not).
     expect(formatQuotaSource(harnesses, failedRun(), "zh", pools(at(14, 19), NOW - 3_600_000), NOW)).toBe("Claude Code · 请求太频繁");

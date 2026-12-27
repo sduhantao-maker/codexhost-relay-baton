@@ -3,6 +3,7 @@ import { OPEN_THREAD_EVENT, RPC_METHODS } from "../core/rpc.js";
 import type { OpenThreadDetail, RpcMethod, RpcParams, RpcReturns, RpcSuccess, StateSnapshot } from "../core/rpc.js";
 import type { PageApi } from "../host/types.js";
 import { createAgentIcon } from "../ui/agent-icon.js";
+import { createLanguageReport } from "../ui/language.js";
 import { applyPageLook } from "../ui/page-tokens.js";
 import { createCallout } from "./components.js";
 import { enableDialog, relayFocus, renderStatus } from "./header.js";
@@ -52,6 +53,8 @@ export function mount(root: HTMLElement, api: PageApi): () => void {
   if (!win || api.signal.aborted) return () => {};
   const view = win;
   let lang: Language = api.locale.toLowerCase().startsWith("zh") ? "zh" : "en";
+  // W28 (D31, §14): the backend writes in the language the interface is in.
+  const languageReport = createLanguageReport(api.backend, () => lang);
   let tab: Tab = "chains";
   let snapshot: StateSnapshot | undefined;
   let health: HealthReading | undefined;
@@ -284,7 +287,10 @@ export function mount(root: HTMLElement, api: PageApi): () => void {
   }
 
   async function invoke<M extends RpcMethod>(method: M, params: RpcParams[M]): Promise<RpcReturns[M]> {
-    return await (params === undefined ? api.backend.invoke(method) : api.backend.invoke(method, params)) as RpcReturns[M];
+    const result = await (params === undefined ? api.backend.invoke(method) : api.backend.invoke(method, params)) as RpcReturns[M];
+    // W28: a report of the language that is still owed goes with the next call of the page's that works.
+    if (typeof result === "object" && result !== null && "ok" in result) languageReport.read();
+    return result;
   }
 
   /** Reads the icons for this version of the set. A set that cannot be read is asked for again at the next refresh. */
@@ -538,6 +544,7 @@ export function mount(root: HTMLElement, api: PageApi): () => void {
     const reopen = !!dialog;
     if (reopen) closeDialog();
     lang = locale.toLowerCase().startsWith("zh") ? "zh" : "en";
+    languageReport.changed();
     render();
     if (reopen) toggleRelay();
   });
@@ -549,6 +556,7 @@ export function mount(root: HTMLElement, api: PageApi): () => void {
   api.signal.addEventListener("abort", stop, { once: true });
   render();
   void refresh();
+  languageReport.changed();
 
   function stop(): void {
     if (stopped) return;
@@ -560,6 +568,7 @@ export function mount(root: HTMLElement, api: PageApi): () => void {
     doc.removeEventListener("click", closeOutsideMenu);
     doc.removeEventListener("visibilitychange", onVisibility);
     api.signal.removeEventListener("abort", stop);
+    languageReport.dispose();
     stopLocale();
     stopTheme();
     shell.remove();

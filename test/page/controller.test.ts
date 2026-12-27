@@ -449,7 +449,8 @@ describe("page writes and navigation", () => {
     await ui.backend.invoke(RPC_METHODS.settingsUpdate, { patch: { accent: "ink" }, expectSettingsRevision: 4 });
     ui.find<HTMLInputElement>('[data-focus="accent:amber"]').click();
     await settle();
-    expect(ui.invoke.mock.calls).toEqual([
+    // W28: the page also reports its language once when it opens, which `w28-language-report.test.ts` covers.
+    expect(ui.invoke.mock.calls.filter(([method]) => method !== RPC_METHODS.uiLanguage)).toEqual([
       [RPC_METHODS.stateGet],
       // W17: the icons are read once for the version state.get shows, and the refresh after the rejection shows the same one.
       [RPC_METHODS.harnessesIcons],

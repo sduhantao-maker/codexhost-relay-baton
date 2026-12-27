@@ -2,6 +2,7 @@ import { request } from "node:http";
 import type { IncomingMessage } from "node:http";
 import { NOTIFY_MISMATCH_CODE } from "../core/children.js";
 import { normalizeRoleSlug } from "../core/group.js";
+import { validId } from "../core/host-id.js";
 import { LINK_PROVIDER } from "../core/links.js";
 import {
   HOST_CREDENTIALS_RETRY_MS,
@@ -371,6 +372,12 @@ function rebindOutcome(failure: RequestFailure): GroupRebindResult {
   return { outcome: "unclear", errorCode: failure.code, ...(failure.status === undefined ? {} : { httpStatus: failure.status }) };
 }
 
+/** §10, W27: the reply to a message that started a turn: the conversation it was sent to, and the turn. Nothing else is kept. */
+function decodeSend({ status, body }: Reply, threadId: string): { outcome: "accepted"; turnId: string } {
+  if (status !== 200 || !isRecord(body) || body.threadId !== threadId || !validId(body.turnId)) throw replyError({ status, body });
+  return { outcome: "accepted", turnId: body.turnId };
+}
+
 function decodeStart(reply: Reply): DelegateStartResult {
   const body = reply.body;
   if (reply.status === 200 && isRecord(body) && typeof body.threadId === "string") {
@@ -495,6 +502,22 @@ export function createHostApi({
       if (reply.status !== 200 || !isRecord(reply.body) ||
         (reply.body.delivery !== "started" && reply.body.delivery !== "mailbox")) throw replyError(reply);
     }),
+    async sendTurn(threadId, message, permitSend) {
+      await loadCredentials();
+      const credentials = current;
+      if (!credentials || failure) return { outcome: "notSent" };
+      // The host answers once the turn has started, which may mean bringing the agent up: as long as a start is given.
+      const signal = AbortSignal.timeout(HOST_START_TIMEOUT_MS);
+      const begunAt = now();
+      if (!permitSend(credentials.connection.host.hostGeneration)) return { outcome: "notSent" };
+      try {
+        return await send(credentials, "/v1/thread/send", JSON.stringify({ threadId, message }), signal,
+          (reply) => decodeSend(reply, threadId), begunAt);
+      } catch (error) {
+        const { code } = error instanceof RequestFailure ? error : new RequestFailure("REQUEST_FAILED");
+        return code === "THREAD_BUSY" ? { outcome: "busy" } : { outcome: "failed", errorCode: code };
+      }
+    },
     watchThread: (threadId, notifyThreadId, timeoutMs) => call("/v1/thread/watch", { threadId, notifyThreadId, timeoutMs },
       (reply) => decodeWatch(reply, threadId, notifyThreadId)),
     listHarnesses: () => call("/v1/harness/list", {}, (reply) => decodeRead(reply, harnessList)),

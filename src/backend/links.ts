@@ -49,7 +49,7 @@ export class ThreadLinks {
 
   constructor(
     private readonly redactTitle: (title: string) => string,
-    private readonly language: PackageLanguage = "en",
+    private readonly language: () => PackageLanguage = () => "en",
   ) {}
 
   get snapshot(): RelayThreadLinksV1 { return this.#snapshot; }
@@ -168,7 +168,7 @@ export class ThreadLinks {
             endpoint.harnessId = successor.harnessId;
           }
           if (endpoint.title === undefined) {
-            endpoint.title = this.redactTitle(relayTitle(this.language, index, origin.title)).slice(0, MAX_LINK_TITLE_CODE_UNITS);
+            endpoint.title = this.redactTitle(relayTitle(this.language(), index, origin.title)).slice(0, MAX_LINK_TITLE_CODE_UNITS);
           }
           endpoints.set(target, endpoint);
         }

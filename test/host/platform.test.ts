@@ -13,7 +13,7 @@ const others: NodeJS.Platform[] = ["win32", "linux", "freebsd", "openbsd", "suno
 describe.each(others)("on %s", (platform) => {
   it("sends no system notification and starts nothing, whatever the notice", () => {
     const spawnProcess = vi.fn();
-    const notifier = createNotifier({ platform, spawnProcess, env: { LANG: "en_US.UTF-8" } });
+    const notifier = createNotifier({ platform, spawnProcess, language: () => "en" });
     for (const notification of [
       { kind: "faulted" }, { kind: "grace", harnessName: "Agent", graceMs: 90_000 }, { kind: "asking", harnessName: "Agent" },
       { kind: "done", harnessName: "Agent" }, { kind: "incident", harnessName: "Agent" },

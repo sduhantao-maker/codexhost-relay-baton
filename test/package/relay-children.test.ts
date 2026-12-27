@@ -30,7 +30,7 @@ const source = (children: readonly PackageChild[]) => vi.fn<ChildrenOf>(() => ch
 
 function packages(childrenOf?: ChildrenOf) {
   return new RelayPackages({
-    api: {} as HostApi, scheduler: {} as Scheduler, workspace: {} as WorkspaceProbe, language: "en",
+    api: {} as HostApi, scheduler: {} as Scheduler, workspace: {} as WorkspaceProbe, language: () => "en",
     ...(childrenOf && { childrenOf }),
   });
 }
@@ -68,7 +68,7 @@ describe("W9 round 3 what a package asks for", () => {
       api: { readThreadResult: async () => view, readThreadMessages: async () => messages } as unknown as HostApi,
       scheduler: { read: async (_priority: unknown, task: () => unknown) => task() } as unknown as Scheduler,
       workspace: { snapshot: async () => ({ kind: "notGit", recentFiles: [] }) } as unknown as WorkspaceProbe,
-      language: "en", childrenOf,
+      language: () => "en", childrenOf,
     });
     const result = await subject.dryRun("tried", () => true);
     expect(childrenOf).toHaveBeenCalledExactlyOnceWith(["tried"]);

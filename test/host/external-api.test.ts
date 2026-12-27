@@ -908,3 +908,68 @@ describe("thread roleSlug on /v1/thread/read and /v1/thread/list (W21, design D2
     await expect(wrong.api.listThreads()).rejects.toMatchObject({ name: "HostReadError", code: "INVALID_RESPONSE" });
   });
 });
+
+describe("sending a turn to a conversation (design §10, W27)", () => {
+  const accepted = {
+    threadId: "origin", turnId: "turn-2", harnessId: "codex", status: "running",
+    next: { read: "codexhost thread read origin", wait: "codexhost thread wait origin" },
+  };
+
+  it("posts only the conversation and the message to /v1/thread/send, and keeps the new turn", async () => {
+    const { api, requests, credentials } = await localHost((res) => json(res, 200, accepted));
+    const gate = vi.fn(() => true);
+    expect(await api.sendTurn("origin", "Carry on.", gate)).toEqual({ outcome: "accepted", turnId: "turn-2" });
+    expect(gate.mock.calls).toEqual([[credentials.connection.host.hostGeneration]]);
+    expect(requests.map(({ route, body }) => [route, body])).toEqual([["/v1/thread/send", { threadId: "origin", message: "Carry on." }]]);
+  });
+
+  it.each([
+    ["another conversation", 200, { ...accepted, threadId: "other" }, "INVALID_RESPONSE"],
+    ["no turn", 200, { threadId: "origin" }, "INVALID_RESPONSE"],
+    ["an empty turn", 200, { ...accepted, turnId: "" }, "INVALID_RESPONSE"],
+    ["a turn that is not a string", 200, { ...accepted, turnId: 2 }, "INVALID_RESPONSE"],
+    ["a refusal", 400, { error: { code: "DELEGATION_FAILED", message: "m" } }, "DELEGATION_FAILED"],
+    ["a server error", 500, {}, "HTTP_ERROR"],
+    ["a redirect", 302, {}, "REDIRECT"],
+    ["a rejected token", 401, {}, "CREDENTIALS_REJECTED"],
+  ])("says the message did not go through for %s", async (_name, status, body, errorCode) => {
+    const { api } = await localHost((res) => json(res, status, body));
+    expect(await api.sendTurn("origin", "Carry on.", () => true)).toEqual({ outcome: "failed", errorCode });
+  });
+
+  it("says the conversation is busy when the host says so", async () => {
+    const { api } = await localHost((res) => json(res, 409, { error: { code: "THREAD_BUSY", message: "m" } }));
+    expect(await api.sendTurn("origin", "Carry on.", () => true)).toEqual({ outcome: "busy" });
+  });
+
+  it("says so for a reply that cannot be read and for one that is cut off", async () => {
+    const broken = await localHost((res) => { res.writeHead(200); res.end("{"); });
+    expect(await broken.api.sendTurn("origin", "Carry on.", () => true)).toEqual({ outcome: "failed", errorCode: "INVALID_RESPONSE" });
+    const cut = await localHost((res) => { res.writeHead(200); res.write("{", () => res.destroy()); });
+    expect(await cut.api.sendTurn("origin", "Carry on.", () => true)).toEqual({ outcome: "failed", errorCode: "RESPONSE_INTERRUPTED" });
+  });
+
+  it("waits as long as a start does, for the turn may have to bring the agent up first", async () => {
+    const abort = new AbortController();
+    const timeout = vi.spyOn(AbortSignal, "timeout").mockReturnValue(abort.signal);
+    const { api } = await localHost(() => setImmediate(() => abort.abort()));
+    expect(await api.sendTurn("origin", "Carry on.", () => true)).toEqual({ outcome: "failed", errorCode: "TIMEOUT" });
+    expect(timeout).toHaveBeenCalledExactlyOnceWith(120_000);
+  });
+
+  it("sends nothing when the gate refuses, or without credentials", async () => {
+    const { api, requests, readCredentials } = await localHost((res) => json(res, 200, accepted));
+    expect(await api.sendTurn("origin", "Carry on.", () => false)).toEqual({ outcome: "notSent" });
+    readCredentials.mockResolvedValue({ connection: { health: "noCredentials" } });
+    expect(await api.sendTurn("origin", "Carry on.", () => true)).toEqual({ outcome: "notSent" });
+    expect(requests).toHaveLength(0);
+  });
+
+  it("keeps the message and the address out of its request log", async () => {
+    const { api, log, credentials } = await localHost((res) => json(res, 500, {}));
+    await api.sendTurn("origin", "Private synthetic message.", () => true);
+    const bytes = JSON.stringify(log.mock.calls);
+    for (const secret of [token, credentials.endpoint.href, "Private synthetic message."]) expect(bytes).not.toContain(secret);
+    expect(log.mock.calls.map(([entry]) => [entry.route, entry.errorCategory])).toEqual([["/v1/thread/send", "HTTP_ERROR"]]);
+  });
+});
